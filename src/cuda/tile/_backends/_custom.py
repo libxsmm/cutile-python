@@ -92,7 +92,7 @@ _tls = _ThreadState()
 
 
 def _import_backend_module(module: str):
-    # Support shorthand names (e.g. "cpu") for built-in backends.
+    # Support shorthand names (e.g. "xpu") for built-in backends.
     candidates = [module]
     if "." not in module:
         candidates.insert(0, f"cuda.tile._backends.{module}")
@@ -119,7 +119,7 @@ def set_backend(backend) -> None:
 
     Args:
         backend: A :class:`Backend` module (or object) or its name. Short names
-            such as ``"cpu"`` select the built-in backends. ``None``
+            such as ``"cpu"`` or ``"xpu"`` select the built-in backends. ``None``
             restores the default CUDA path.
     """
     global _backend

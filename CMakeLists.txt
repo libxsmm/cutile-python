@@ -120,7 +120,7 @@ endif()
 add_subdirectory(cext)
 add_subdirectory(experimental/cuda-lang/)
 
-# The non-CUDA variant (cpu) additionally builds its backend; see backends/README.md.
+# The non-CUDA variants (cpu, xpu) additionally build their backend; see backends/README.md.
 if (CUTILE_BUILD_VARIANT AND NOT CUTILE_BUILD_VARIANT STREQUAL "cuda")
     add_subdirectory(backends)
 endif()

@@ -66,6 +66,7 @@ include = [
     "cuda.tile._library_lifecycle",
     "cuda.tile._backends",
     "cuda.tile._backends.cpu",
+    "cuda.tile._backends.xpu",
     "cuda.tile.tune",
     "cuda.tile.jax",
 ]
@@ -95,9 +96,20 @@ cpu = [
     "numpy",
     "torch",
 ]
+xpu = [
+    { include-group = "backend-build" },
+    "numpy",
+    "torch==2.13.0+xpu; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+    # A dependency of torch, listed so that uv takes it from the PyTorch XPU index.
+    "triton-xpu==3.7.2; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+
 
 [tool.uv]
 managed = true
+conflicts = [
+    [{ group = "cpu" }, { group = "xpu" }],
+]
 # Without this, uv derives a key from `packages.find.where` and stores it as an
 # mtime while comparing it as an inode, so it rebuilds on every sync.
 cache-keys = [
@@ -122,7 +134,14 @@ name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
+[[tool.uv.index]]
+name = "pytorch-xpu"
+url = "https://download.pytorch.org/whl/xpu"
+explicit = true
+
 [tool.uv.sources]
 torch = [
     { index = "pytorch-cpu", group = "cpu" },
+    { index = "pytorch-xpu", group = "xpu" },
 ]
+triton-xpu = { index = "pytorch-xpu" }

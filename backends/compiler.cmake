@@ -43,11 +43,23 @@ else()
     set_target_properties(_compiler PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${LLVM_BINARY_DIR}/lib")
 endif()
 
-include("${CMAKE_CURRENT_SOURCE_DIR}/${CUTILE_BUILD_VARIANT}/compiler.cmake")
+if(CUTILE_BUILD_VARIANT STREQUAL "cpu")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cpu/compiler.cmake")
+else()
+    if(NOT OCLOC_FOUND OR LLVM_BUILD_LLVM_DYLIB)
+        message(FATAL_ERROR "The XPU compiler requires MLIR's in-process libocloc support")
+    endif()
+    target_sources(_compiler PRIVATE xpu/compiler_xpu.cpp)
+    target_include_directories(_compiler PRIVATE "${OCLOC_INCLUDE_DIR}")
+    target_link_libraries(_compiler PRIVATE
+        MLIRGPUPipelines MLIRXeVMTarget
+        MLIRGPUToLLVMIRTranslation
+        "${OCLOC_LIBRARY}")
+endif()
 
 if(NOT LLVM_ENABLE_RTTI)
     set_source_files_properties(
-        mlir/LowerVectorScan.cpp
+    mlir/LowerVectorScan.cpp
         PROPERTIES COMPILE_OPTIONS "-fno-rtti")
 endif()
 

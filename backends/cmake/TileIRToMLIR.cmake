@@ -58,6 +58,11 @@ find_package(Git REQUIRED)
 find_program(CUTILE_CLANG_EXECUTABLE NAMES clang REQUIRED)
 find_program(CUTILE_CLANGXX_EXECUTABLE NAMES clang++ REQUIRED)
 find_program(CUTILE_LLD_EXECUTABLE NAMES ld.lld REQUIRED)
+if(CUTILE_BUILD_VARIANT STREQUAL "xpu")
+    find_path(OCLOC_INCLUDE_DIR NAMES ocloc_api.h
+        HINTS ${OCLOC_PACKAGE_DIR} ENV CPATH ENV CPLUS_INCLUDE_PATH
+        PATH_SUFFIXES include REQUIRED)
+endif()
 
 include(ExternalProject)
 set(_required_llvm_revisions_file
@@ -78,7 +83,17 @@ set(_cutile_checkout_command
     "-DPATCH=${_cutile_llvm_patch}"
     -P "${_cutile_checkout_script}")
 
-include("${CMAKE_CURRENT_SOURCE_DIR}/${CUTILE_BUILD_VARIANT}/toolchain.cmake")
+if(CUTILE_BUILD_VARIANT STREQUAL "cpu")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/cpu/toolchain.cmake")
+else()
+    set(_cutile_llvm_targets host)
+    set(_cutile_llvm_projects mlir)
+    set(_cutile_llvm_experimental_targets SPIRV)
+    set(_cutile_disable_ocloc OFF)
+    set(_cutile_backend_cmake_args
+        "-DOCLOC_INCLUDE_DIR:PATH=${OCLOC_INCLUDE_DIR}"
+        "-DOCLOC_PACKAGE_DIR:PATH=${OCLOC_PACKAGE_DIR}")
+endif()
 set(_cutile_llvm_build_targets _compiler)
 set(_cutile_llvm_byproducts "${CUTILE_COMPILER_PATH}")
 set(_cutile_external_projects "TileIRToMLIR|cuTileCompiler")

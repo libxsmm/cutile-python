@@ -19,6 +19,7 @@ is_windows = sys.platform == "win32"
 # its runtime files, into cuda/tile/_backends with `cmake --install`.
 _backend_extensions = {
     "cpu": "cuda.tile._backends.cpu._cpu",
+    "xpu": "cuda.tile._backends.xpu._level_zero",
 }
 build_variant = os.getenv("CUTILE_BUILD_VARIANT", "cuda")
 if build_variant != "cuda" and build_variant not in _backend_extensions:

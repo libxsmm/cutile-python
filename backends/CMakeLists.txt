@@ -15,11 +15,11 @@ endif()
 # Python backend in src/cuda/tile/_backends.
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    message(FATAL_ERROR "The native CPU compiler currently supports Linux only")
+    message(FATAL_ERROR "The native CPU/XPU compilers currently support Linux only")
 endif()
 
-if (NOT CUTILE_BUILD_VARIANT STREQUAL "cpu")
-    message(FATAL_ERROR "CUTILE_BUILD_VARIANT must be one of: cuda, cpu")
+if (NOT CUTILE_BUILD_VARIANT MATCHES "^(cpu|xpu)$")
+    message(FATAL_ERROR "CUTILE_BUILD_VARIANT must be one of: cuda, cpu, xpu")
 endif()
 
 # Installing only this component skips the install rules of cuTile's other

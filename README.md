@@ -12,24 +12,29 @@ or built from source located in the [docs](docs/) folder.
 > Non-CUDA Backends (Experimental)
 > --------------------------------
 >
-> Non-CUDA backend support on Linux is experimental. The CPU backend is available,
-> and Intel GPU (XPU) support is planned. Backends integrate by intercepting
+> Non-CUDA backend support on Linux is experimental. CPU and Intel GPU (XPU)
+> backends are available. Backends integrate by intercepting
 > TileIR, a design that could also support other platforms.
 >
-> To build the CPU backend from source, install the prerequisites below, then run
+> To build a non-CUDA backend from source, install the prerequisites below, then run
 > these commands from the repository root:
 >
 > ```bash
 > uv venv --python 3.12
 > source .venv/bin/activate
 >
+> # Choose ONE backend:
 > CUTILE_BUILD_VARIANT=cpu uv sync --group cpu --no-build-isolation-package cuda-tile
+> CUTILE_BUILD_VARIANT=xpu uv sync --group xpu --no-build-isolation-package cuda-tile
 > ```
 >
 > - **CPU:** requires GCC with OpenMP, Clang, and LLD. See the
 >   [CPU guide](backends/cpu/README.md) for prerequisites, sample runs, and usage.
+> - **XPU:** requires Linux x86-64 and Intel GPU development software; initialize
+>   the Intel environment **before building**. See the
+>   [XPU guide](backends/xpu/README.md) for environment setup, sample runs, and usage.
 >
-> The CPU build does not require an NVIDIA GPU or CUDA driver. Each environment supports
+> Neither build requires an NVIDIA GPU or CUDA driver. Each environment supports
 > one build variant. See the [backend overview](backends/README.md) for runtime
 > selection and shared behavior.
 >

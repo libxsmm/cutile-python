@@ -18,8 +18,8 @@ from cuda.tile._exception import TileCompilerTimeoutError
 def test_native_compiler_rejects_wrong_variant(monkeypatch):
     monkeypatch.setattr(
         _native.importlib, "import_module", lambda _: SimpleNamespace(backend="cpu"))
-    with pytest.raises(RuntimeError, match="targets cpu, not other"):
-        _native.compiler("other")
+    with pytest.raises(RuntimeError, match="targets cpu, not xpu"):
+        _native.compiler("xpu")
 
 
 def test_default_compilation_stays_in_process(monkeypatch):
@@ -115,11 +115,20 @@ def test_native_rejects_unsupported_rounding(native, bytecode, monkeypatch, mode
     data, signature = bytecode(kernel, args, cpu)
     monkeypatch.setattr(default_tile_context.config, "compiler_timeout_sec", timeout)
     with pytest.raises(ValueError, match=f"unsupported rounding mode {mode.value}"):
-        cpu.compile(data, signature, cpu.Options(False))
+        if native.backend == "cpu":
+            cpu.compile(data, signature, cpu.Options(False))
+        else:
+            _native.invoke("xpu", "compile_xpu", data, (32, 1, 1), False,
+                           "workgroup", True, "bmg", False)
 
 
 def test_native_worker_compiles_bytecode(native, bytecode, monkeypatch):
-    backend, options = cpu, cpu.Options(False)
+    if native.backend == "cpu":
+        backend, options = cpu, cpu.Options(False)
+    else:
+        from cuda.tile._backends import xpu
+        backend = xpu
+        options = xpu.normalize_options({"block_threads": 32})
     data, signature = bytecode(_empty, (), backend)
     monkeypatch.setattr(default_tile_context.config, "compiler_timeout_sec", 30)
     assert backend.compile(data, signature, options).startswith(b"\x7fELF")

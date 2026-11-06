@@ -8,6 +8,9 @@ tensors. Grids can have one, two, or three dimensions. The backend is
 experimental, so verify results for your workload; compile times can be long
 and performance depends on the kernel and host CPU.
 
+The [backend overview](../README.md) explains selection, caching, and limitations
+shared with XPU.
+
 ## Prerequisites
 
 - Linux, Git, and [uv](https://docs.astral.sh/uv/getting-started/installation/).

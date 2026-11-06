@@ -131,10 +131,10 @@ def test_shared_build_only_configures_when_needed(llvm_build):
     run("cpu")
     log = binary / "configured.txt"
     assert log.read_text().splitlines() == ["cpu:mlir;lld"]
-    run("other")
-    run("other")
+    run("xpu")
+    run("xpu")
     run("cpu")
-    assert log.read_text().splitlines() == ["cpu:mlir;lld", "other:mlir;lld", "cpu:mlir;lld"]
+    assert log.read_text().splitlines() == ["cpu:mlir;lld", "xpu:mlir;lld", "cpu:mlir;lld"]
     # Manual cache edits must not defeat variant/configuration restoration.
     cache = binary / "CMakeCache.txt"
     cache.write_text(cache.read_text().replace(
