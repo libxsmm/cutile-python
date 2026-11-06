@@ -45,31 +45,3 @@ CUDA-specific hints such as `num_ctas` and `occupancy` do not apply.
 Run the backend tests from the repository root with `python -m pytest backends`.
 The backend-specific guides explain test dependencies and running only CPU or
 XPU tests. Shared tests live in `backends/test`.
-
-## Implement a backend
-
-Native sources are organized by backend: `cpu/` and `xpu/` each contain
-`compiler_<backend>.cpp`, `launcher_<backend>.cpp`, and a `test/` directory.
-Shared MLIR compiler sources live in `mlir/`, compiler build rules
-(`compiler.cmake`) live directly in this directory, and shared tests live in
-`test/`. The launchers share native argument extraction and cache handling in
-`launch.h`; each supplies its own ABI packing and execution adapter.
-
-Measure warmed CPU launch overhead with
-`python backends/cpu/test/bench_launch.py --compare`. The benchmark alternates
-Python and native dispatch in one process, includes real vector-add execution,
-and reports medians after compilation and warmup.
-
-Run all backend tests with `python -m pytest backends`, or select
-`backends/cpu/test`, `backends/xpu/test`, or `backends/test` for a subset.
-
-A custom backend is a module or object implementing the
-[`Backend` protocol](../src/cuda/tile/_backends/_custom.py), selected with
-`ct.set_backend(backend)`. Signature construction and binary caching are shared;
-the backend supplies option validation, compilation, loading, launching, and
-synchronization.
-
-Implementation details are documented in the
-[CPU entry module](../src/cuda/tile/_backends/cpu/__init__.py),
-[XPU entry module](../src/cuda/tile/_backends/xpu/__init__.py), and
-[shared native compiler module](../src/cuda/tile/_backends/_native.py).

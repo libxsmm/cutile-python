@@ -18,8 +18,8 @@ from cuda.tile._exception import TileCompilerTimeoutError
 def test_native_compiler_rejects_wrong_variant(monkeypatch):
     monkeypatch.setattr(
         _native.importlib, "import_module", lambda _: SimpleNamespace(backend="cpu"))
-    with pytest.raises(RuntimeError, match="targets cpu, not xpu"):
-        _native.compiler("xpu")
+    with pytest.raises(RuntimeError, match="targets cpu, not other"):
+        _native.compiler("other")
 
 
 def test_default_compilation_stays_in_process(monkeypatch):
@@ -110,25 +110,20 @@ def _divide_with_rounding(mode):
                                   ct.RoundingMode.RP])
 @pytest.mark.parametrize("timeout", [None, 30])
 def test_native_rejects_unsupported_rounding(native, bytecode, monkeypatch, mode, timeout):
+    if native.backend != "cpu":
+        pytest.skip("requires the CPU compiler")
     kernel = _divide_with_rounding(mode)
     args = tuple(np.ones(1, dtype=np.float32) for _ in range(3))
     data, signature = bytecode(kernel, args, cpu)
     monkeypatch.setattr(default_tile_context.config, "compiler_timeout_sec", timeout)
     with pytest.raises(ValueError, match=f"unsupported rounding mode {mode.value}"):
-        if native.backend == "cpu":
-            cpu.compile(data, signature, cpu.Options(False))
-        else:
-            _native.invoke("xpu", "compile_xpu", data, (32, 1, 1), False,
-                           "workgroup", True, "bmg", False)
+        cpu.compile(data, signature, cpu.Options(False))
 
 
 def test_native_worker_compiles_bytecode(native, bytecode, monkeypatch):
-    if native.backend == "cpu":
-        backend, options = cpu, cpu.Options(False)
-    else:
-        from cuda.tile._backends import xpu
-        backend = xpu
-        options = xpu.normalize_options({"block_threads": 32})
+    if native.backend != "cpu":
+        pytest.skip("requires the CPU compiler")
+    backend, options = cpu, cpu.Options(False)
     data, signature = bytecode(_empty, (), backend)
     monkeypatch.setattr(default_tile_context.config, "compiler_timeout_sec", 30)
     assert backend.compile(data, signature, options).startswith(b"\x7fELF")

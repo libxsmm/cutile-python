@@ -10,6 +10,7 @@ import pytest
 
 import cuda.tile as ct
 from cuda.tile._backends import _native
+from cuda.tile._cext import default_tile_context
 
 
 @pytest.fixture(autouse=True)
@@ -126,3 +127,36 @@ def test_xpu_scalar_sizes_match_the_native_abi(native, bytecode):
     data, signature = bytecode(_xpu_scalars, args, xpu)
     binary = xpu.compile(data, signature, xpu.normalize_options({"block_threads": 32}))
     assert _xpu_argument_sizes(binary) == dict(enumerate([8] * 5 + [1, 4, 4, 8]))
+
+
+def _divide_with_rounding(mode):
+    @ct.kernel
+    def divide(x, y, out):
+        a = ct.load(x, index=(0,), shape=(1,))
+        b = ct.load(y, index=(0,), shape=(1,))
+        ct.store(out, index=(0,), tile=ct.truediv(a, b, rounding_mode=mode))
+
+    return divide
+
+
+@pytest.mark.parametrize("mode", [ct.RoundingMode.RZ, ct.RoundingMode.RM,
+                                 ct.RoundingMode.RP])
+@pytest.mark.parametrize("timeout", [None, 30])
+def test_xpu_rejects_unsupported_rounding(native, bytecode, monkeypatch, mode, timeout):
+    from cuda.tile._backends import xpu
+
+    args = tuple(np.ones(1, dtype=np.float32) for _ in range(3))
+    data, _ = bytecode(_divide_with_rounding(mode), args, xpu)
+    monkeypatch.setattr(default_tile_context.config, "compiler_timeout_sec", timeout)
+    with pytest.raises(ValueError, match=f"unsupported rounding mode {mode.value}"):
+        _native.invoke("xpu", "compile_xpu", data, (32, 1, 1), False,
+                       "workgroup", True, "bmg", False)
+
+
+def test_xpu_worker_compiles_bytecode(native, bytecode, monkeypatch):
+    from cuda.tile._backends import xpu
+
+    options = xpu.normalize_options({"block_threads": 32})
+    data, signature = bytecode(_empty, (), xpu)
+    monkeypatch.setattr(default_tile_context.config, "compiler_timeout_sec", 30)
+    assert xpu.compile(data, signature, options).startswith(b"\x7fELF")
