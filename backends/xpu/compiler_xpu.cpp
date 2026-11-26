@@ -7,14 +7,17 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/GPU/Pipelines/Passes.h"
+#include "mlir/Dialect/GPU/Transforms/Passes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/LowerVectorScan.h"
 #include "mlir/Pass/PassRegistry.h"
+#include "mlir/Target/LLVM/XeVM/Target.h"
 #include "mlir/Target/LLVMIR/Dialect/GPU/GPUToLLVMIRTranslation.h"
 #include "mlir/Target/LLVMIR/Dialect/XeVM/XeVMToLLVMIRTranslation.h"
 #include "mlir/compiler.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/TargetSelect.h"
 #include <array>
 #include <mutex>
@@ -27,8 +30,7 @@ namespace cutile {
 
 const char *const backendName = "xpu";
 
-// libocloc does not document thread safety; the former Python XeVM path ran
-// under the GIL, so its use stays serialized.
+// libocloc does not document thread safety.
 static std::mutex oclocMutex;
 
 // Give unused arrays the same ranked-memref ABI as arrays accessed by the
@@ -40,9 +42,6 @@ static void prepareArrayArguments(mlir::ModuleOp module,
       return;
     uint64_t expected = 0;
     for (int rank : ranks) {
-      if (rank < -1)
-        throw std::invalid_argument(
-            "XPU parameter ranks must be nonnegative or -1");
       expected += rank < 0 ? 1 : 1 + 2 * uint64_t(rank);
     }
     if (function.getNumArguments() != expected)
@@ -83,6 +82,7 @@ static void prepareArrayArguments(mlir::ModuleOp module,
 void registerBackendTranslations(mlir::DialectRegistry &registry) {
   mlir::registerGPUDialectTranslation(registry);
   mlir::registerXeVMDialectTranslation(registry);
+  mlir::xevm::registerXeVMTargetInterfaceExternalModels(registry);
 }
 
 void registerBackendPasses() {
@@ -97,7 +97,8 @@ static std::string compileXPU(llvm::StringRef bytecode,
                               const std::array<int32_t, 3> &block,
                               bool assumeInBounds, const std::string &opLevel,
                               bool largeRegisters, const std::string &chip,
-                              bool dumpIR, const std::vector<int> &ranks) {
+                              const std::string &dumpPath,
+                              const std::vector<int> &ranks) {
   Compilation compilation;
   auto module = compilation.readTileIR(bytecode);
   compilation.lowerTileIR(
@@ -121,22 +122,35 @@ static std::string compileXPU(llvm::StringRef bytecode,
       throw std::invalid_argument("XPU backend: array accesses cannot be "
                                   "represented by the ranked-memref ABI");
   });
-  if (dumpIR)
-    llvm::errs() << printModule(*module) << '\n';
-  std::string pipeline = "gpu-lower-to-xevm-pipeline{enable-vector-to-xegpu="
-                         "true use-64bit-index=true "
-                         "xegpu-op-level=" +
-                         opLevel + " zebin-chip=" + chip;
+  if (!dumpPath.empty())
+    writeFile(dumpPath, printModule(*module));
+  if (chip.empty() || !llvm::all_of(chip, [](char character) {
+        return llvm::isAlnum(character) || character == '-' ||
+               character == '_' || character == '.';
+      }))
+    throw std::invalid_argument("XPU backend: expected a single ocloc target");
+  if (opLevel != "workgroup" && opLevel != "subgroup" && opLevel != "lane")
+    throw std::invalid_argument("XPU backend: invalid XeGPU operation level");
+  std::string pipeline =
+      "gpu-lower-to-xevm-pipeline{enable-vector-to-xegpu=true "
+      "use-64bit-index=true binary-format=skip xegpu-op-level=" +
+      opLevel + " zebin-chip=" + chip + "}";
+  mlir::GpuModuleToBinaryPassOptions binaryOptions;
   if (largeRegisters)
-    pipeline += " igc-cmd-options=-ze-opt-large-register-file";
-  pipeline += "}";
+    binaryOptions.cmdOptions = "-ze-opt-large-register-file";
   mlir::PassManager pm(&compilation.context);
-  llvm::raw_string_ostream errors(compilation.diagnostics);
-  if (failed(mlir::parsePassPipeline(pipeline, pm, errors)))
-    compilation.fail("constructing the XeVM pipeline");
+  {
+    llvm::raw_string_ostream errors(compilation.diagnostics);
+    if (failed(mlir::parsePassPipeline(pipeline, pm, errors)))
+      compilation.fail("constructing the XeVM pipeline");
+  }
+  compilation.run(*module, pm);
+  mlir::PassManager serialization(&compilation.context);
+  serialization.addPass(
+      mlir::createGpuModuleToBinaryPass(std::move(binaryOptions)));
   {
     std::lock_guard<std::mutex> guard(oclocMutex);
-    compilation.run(*module, pm);
+    compilation.run(*module, serialization);
   }
   auto binaries = module->getOps<mlir::gpu::BinaryOp>();
   if (!llvm::hasSingleElement(binaries))
@@ -185,19 +199,19 @@ void bindBackend(nanobind::module_ &module) {
       "compile_xpu",
       [](nb::bytes bytecode, const std::array<int32_t, 3> &block,
          bool assumeInBounds, const std::string &opLevel, bool largeRegisters,
-         const std::string &chip, bool dumpIR, const std::vector<int> &ranks) {
+         const std::string &chip, const std::string &dumpPath,
+         const std::vector<int> &ranks) {
         llvm::StringRef input(bytecode.c_str(), bytecode.size());
         std::string binary;
         {
           nb::gil_scoped_release release;
           binary = compileXPU(input, block, assumeInBounds, opLevel,
-                              largeRegisters, chip, dumpIR, ranks);
+                              largeRegisters, chip, dumpPath, ranks);
         }
         return nb::bytes(binary.data(), binary.size());
       },
       "bytecode"_a, "block"_a, "assume_in_bounds"_a, "op_level"_a,
-      "large_register_file"_a, "chip"_a, "dump_ir"_a,
-      "parameter_ranks"_a = std::vector<int>{});
+      "large_register_file"_a, "chip"_a, "dump_path"_a, "parameter_ranks"_a);
   module.def("xpu_identity", compilerIdentity,
              nb::call_guard<nb::gil_scoped_release>());
 }

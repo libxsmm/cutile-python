@@ -36,11 +36,6 @@ struct Argument {
   const nb::dlpack::dltensor *tensor = nullptr;
 };
 
-struct Slot {
-  uint64_t value = 0;
-  size_t size = 8;
-};
-
 inline int64_t index(nb::handle value) {
   nb::object integer = nb::steal(PyNumber_Index(value.ptr()));
   if (!integer.is_valid())
@@ -95,14 +90,13 @@ template <typename T> void append(std::string &key, T value) {
   key.append(reinterpret_cast<const char *>(&value), sizeof(value));
 }
 
-template <typename T> Slot slot(T value) {
-  Slot result;
-  result.size = sizeof(T);
-  std::memcpy(&result.value, &value, sizeof(value));
+template <typename T> uint64_t slot(T value) {
+  uint64_t result = 0;
+  std::memcpy(&result, &value, sizeof(value));
   return result;
 }
 
-template <typename T> bool signedSlot(int64_t number, Slot &result) {
+template <typename T> bool signedSlot(int64_t number, uint64_t &result) {
   if (number < std::numeric_limits<T>::min() ||
       number > std::numeric_limits<T>::max())
     return false;
@@ -110,14 +104,14 @@ template <typename T> bool signedSlot(int64_t number, Slot &result) {
   return true;
 }
 
-template <typename T> bool unsignedSlot(uint64_t number, Slot &result) {
+template <typename T> bool unsignedSlot(uint64_t number, uint64_t &result) {
   if (number > std::numeric_limits<T>::max())
     return false;
   result = slot(static_cast<T>(number));
   return true;
 }
 
-inline bool scalarSlot(nb::handle value, char format, Slot &result) {
+inline bool scalarSlot(nb::handle value, char format, uint64_t &result) {
   if (format == '?') {
     result = slot(bool(PyObject_IsTrue(value.ptr())));
     return true;
@@ -193,17 +187,12 @@ bool pack(const std::vector<Argument> &arguments,
           typename Kernel::Arguments &slots) {
   if (arguments.size() != parameters.size())
     return false;
-  auto add = [&](Slot value) {
-    if constexpr (Kernel::memref)
-      slots.push_back(value);
-    else
-      slots.push_back(value.value);
-  };
+  auto add = [&](uint64_t value) { slots.push_back(value); };
   for (size_t arg = 0; arg < arguments.size(); ++arg) {
     const auto &argument = arguments[arg];
     const auto &parameter = parameters[arg];
     if (parameter.rank < 0) {
-      Slot value;
+      uint64_t value;
       if (argument.tensor ||
           !scalarSlot(argument.scalar, parameter.format, value))
         return false;
@@ -240,7 +229,8 @@ bool pack(const std::vector<Argument> &arguments,
 
 template <typename Kernel> class Cache {
   struct Entry {
-    nb::object loaded;
+    nb::object kernelOwner;
+    Kernel *kernel;
     std::vector<Parameter> parameters;
     size_t slots = 0;
   };
@@ -250,7 +240,10 @@ template <typename Kernel> class Cache {
   };
 
 public:
-  Cache(nb::tuple constants, size_t limit) : limit(limit) {
+  Cache(nb::tuple constants, size_t limit, size_t alignment)
+      : limit(limit), alignment(alignment) {
+    if (!alignment)
+      throw nb::value_error("native launch cache alignment must be positive");
     for (nb::handle constant : constants)
       this->constants.push_back(nb::cast<bool>(constant));
     discoverExporters();
@@ -276,9 +269,7 @@ public:
     if (!pack<Kernel>(arguments, entry->parameters, slots))
       return nb::none();
     auto dims = dimensions(grid);
-    synchronize(stream);
-    auto &kernel = nb::cast<Kernel &>(entry->loaded.attr("kernel"));
-    kernel.launchNative(slots, dims, options, entry->loaded);
+    entry->kernel->launchNative(slots, dims, options, stream);
     return nb::bool_(true);
   }
 
@@ -293,12 +284,16 @@ public:
           std::memcmp(key.data(), expected.data(), key.size()) != 0)
         return;
     }
-    auto entry =
-        std::make_shared<Entry>(Entry{loaded, plan(loaded.attr("native_plan"))});
+    nb::object kernelOwner = loaded.attr("kernel");
+    auto &kernel = nb::cast<Kernel &>(kernelOwner);
+    auto entry = std::make_shared<Entry>(Entry{
+        std::move(kernelOwner), &kernel, plan(loaded.attr("native_plan"))});
     for (const auto &parameter : entry->parameters)
-      entry->slots += parameter.rank < 0
-                          ? 1
-                          : 2 * parameter.rank + (Kernel::memref ? 3 : 1);
+      entry->slots += parameter.rank < 0 ? 1
+                                         : 2 * size_t(parameter.rank) +
+                                               (Kernel::memref ? 3 : 1);
+    if (entry->slots != kernel.argumentSlots())
+      throw nb::value_error("native argument count does not match the kernel");
     std::lock_guard<std::mutex> lock(mutex);
     auto found = entries.find(key);
     if (found != entries.end()) {
@@ -442,7 +437,7 @@ private:
       append(key, tensor.ndim);
       uintptr_t pointer =
           reinterpret_cast<uintptr_t>(tensor.data) + tensor.byte_offset;
-      append(key, pointer & -pointer);
+      append(key, pointer % alignment == 0);
       for (int dim = 0; dim < tensor.ndim; ++dim) {
         // DLPack exporters may rewrite strides of singleton dimensions.
         if (tensor.shape[dim] <= 1 || tensor.strides[dim] < 0)
@@ -456,6 +451,7 @@ private:
   }
 
   size_t limit;
+  size_t alignment;
   std::vector<bool> constants;
   nb::object tensorType, parameterType, numpyArrayType, toDlpack;
   std::mutex mutex;
@@ -466,11 +462,12 @@ private:
 template <typename Kernel> void bindCache(nb::module_ &module) {
   using NativeCache = Cache<Kernel>;
   nb::class_<NativeCache>(module, "LaunchCache")
-      .def(nb::init<nb::tuple, size_t>())
+      .def(nb::init<nb::tuple, size_t, size_t>(), nb::arg("constants"),
+           nb::arg("limit"), nb::arg("alignment"))
       .def("launch", &NativeCache::launch, nb::arg("args"),
            nb::arg("stream").none(), nb::arg("grid"), nb::arg("options"))
-       .def("insert", &NativeCache::insert, nb::arg("args"), nb::arg("loaded"),
-         nb::arg("expected_key").none() = nb::none())
+      .def("insert", &NativeCache::insert, nb::arg("args"), nb::arg("loaded"),
+           nb::arg("expected_key").none() = nb::none())
       .def("__len__", &NativeCache::size);
 }
 

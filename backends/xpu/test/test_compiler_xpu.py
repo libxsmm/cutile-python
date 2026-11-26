@@ -4,24 +4,21 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import re
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 import cuda.tile as ct
 from cuda.tile._backends import _native
-from cuda.tile._cext import default_tile_context
 
 
 @pytest.fixture(autouse=True)
-def _xpu_compiler(native):
+def _xpu_compiler(native, monkeypatch):
     if native.backend != "xpu":
         pytest.skip("requires the XPU compiler")
-
-
-@ct.kernel
-def _empty():
-    pass
+    monkeypatch.setenv("CUTILE_XPU_ARCH", "bmg")
 
 
 @ct.kernel
@@ -30,28 +27,30 @@ def _add_one(x, out, TILE: ct.Constant[int]):
     ct.store(out, index=(ct.bid(0),), tile=value + 1)
 
 
-@pytest.mark.parametrize("large_register_file", [False, True])
-@pytest.mark.parametrize("with_memory", [False, True])
 def test_xpu_compiles_bytecode_without_tools_or_mlir_python(
-        native, bytecode, monkeypatch, tmp_path, large_register_file, with_memory):
+    bytecode, monkeypatch, tmp_path):
     from cuda.tile._backends import xpu
 
+    monkeypatch.delenv("CUTILE_XPU_ARCH")
+    monkeypatch.setattr(torch.xpu, "is_available", lambda: True)
+    monkeypatch.setattr(torch.xpu, "get_device_properties",
+                        lambda _: SimpleNamespace(device_id=0xE20B))
     monkeypatch.setenv("PATH", "")
     monkeypatch.setattr(
         _native.subprocess, "run",
         lambda *args, **kwargs: pytest.fail("unexpected compiler subprocess"))
     monkeypatch.chdir(tmp_path)
     arguments = (np.zeros(256, dtype=np.float32), np.empty(256, dtype=np.float32), 256)
-    data, signature = bytecode(
-        _add_one if with_memory else _empty, arguments if with_memory else (), xpu)
-    options = xpu.normalize_options({
-        "block_threads": 32,
-        "large_register_file": large_register_file})
-    identity = xpu.compiler_identity(options)
-    assert isinstance(identity, str) and len(identity) == 64
-    assert xpu.compiler_identity(options) == identity
-    assert not (tmp_path / "IGC_REVISION").exists()
-    assert xpu.compile(data, signature, options).startswith(b"\x7fELF")
+    data, signature = bytecode(_add_one, arguments, xpu)
+    options = xpu.normalize_options({"block_threads": 32})
+    xpu._detected_chip.cache_clear()
+    try:
+        identity = xpu.compiler_identity(options)
+        assert isinstance(identity, str) and len(identity) == 64
+        assert not (tmp_path / "IGC_REVISION").exists()
+        assert xpu.compile(data, signature, options).startswith(b"\x7fELF")
+    finally:
+        xpu._detected_chip.cache_clear()
 
 
 def test_xpu_large_register_file_reaches_offline_compiler(native, bytecode):
@@ -94,7 +93,7 @@ def _xpu_argument_sizes(binary):
 
 @pytest.mark.parametrize("shape", [(), (13,), (3, 5)])
 @pytest.mark.parametrize("shape_only", [False, True])
-def test_xpu_unused_arrays_keep_ranked_abi(native, bytecode, capfd, shape, shape_only):
+def test_xpu_unused_arrays_keep_ranked_abi(native, bytecode, tmp_path, shape, shape_only):
     from cuda.tile._backends import xpu
 
     if shape_only and not shape:
@@ -102,10 +101,11 @@ def test_xpu_unused_arrays_keep_ranked_abi(native, bytecode, capfd, shape, shape
     kernel = _array_shape_only if shape_only else _unused_array
     args = (np.zeros(shape, dtype=np.float32), 7, np.zeros(32, dtype=np.float32))
     data, _ = bytecode(kernel, args, xpu)
+    dump = tmp_path / "kernel.mlir"
     binary = native.compile_xpu(data, (32, 1, 1), False, "workgroup", True,
-                                "bmg", True, (len(shape), -1, 1))
+                                "bmg", str(dump), (len(shape), -1, 1))
     assert binary.startswith(b"\x7fELF")
-    lowered = capfd.readouterr().err
+    lowered = dump.read_text()
     assert "memref<*" not in lowered
     signature = next(line for line in lowered.splitlines() if "gpu.func @" in line)
     assert signature.count("%arg") == 3
@@ -127,36 +127,3 @@ def test_xpu_scalar_sizes_match_the_native_abi(native, bytecode):
     data, signature = bytecode(_xpu_scalars, args, xpu)
     binary = xpu.compile(data, signature, xpu.normalize_options({"block_threads": 32}))
     assert _xpu_argument_sizes(binary) == dict(enumerate([8] * 5 + [1, 4, 4, 8]))
-
-
-def _divide_with_rounding(mode):
-    @ct.kernel
-    def divide(x, y, out):
-        a = ct.load(x, index=(0,), shape=(1,))
-        b = ct.load(y, index=(0,), shape=(1,))
-        ct.store(out, index=(0,), tile=ct.truediv(a, b, rounding_mode=mode))
-
-    return divide
-
-
-@pytest.mark.parametrize("mode", [ct.RoundingMode.RZ, ct.RoundingMode.RM,
-                                 ct.RoundingMode.RP])
-@pytest.mark.parametrize("timeout", [None, 30])
-def test_xpu_rejects_unsupported_rounding(native, bytecode, monkeypatch, mode, timeout):
-    from cuda.tile._backends import xpu
-
-    args = tuple(np.ones(1, dtype=np.float32) for _ in range(3))
-    data, _ = bytecode(_divide_with_rounding(mode), args, xpu)
-    monkeypatch.setattr(default_tile_context.config, "compiler_timeout_sec", timeout)
-    with pytest.raises(ValueError, match=f"unsupported rounding mode {mode.value}"):
-        _native.invoke("xpu", "compile_xpu", data, (32, 1, 1), False,
-                       "workgroup", True, "bmg", False)
-
-
-def test_xpu_worker_compiles_bytecode(native, bytecode, monkeypatch):
-    from cuda.tile._backends import xpu
-
-    options = xpu.normalize_options({"block_threads": 32})
-    data, signature = bytecode(_empty, (), xpu)
-    monkeypatch.setattr(default_tile_context.config, "compiler_timeout_sec", 30)
-    assert xpu.compile(data, signature, options).startswith(b"\x7fELF")

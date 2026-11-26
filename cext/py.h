@@ -848,7 +848,8 @@ struct MaybeMutex { char dummy; };
 
 
 class MaybeLock {
-    MaybeMutex* mutex;
+  [[maybe_unused]] MaybeMutex *mutex;
+
 public:
     MaybeLock(MaybeMutex* mutex) : mutex(mutex) {
 #ifdef Py_GIL_DISABLED

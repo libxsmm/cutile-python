@@ -187,14 +187,15 @@ def _launch_kinds(backend):
 
 
 def test_launch_flat_reuses_only_accepted_layouts(frontend, flat_backend):
-    # 12288 has the same 4096-byte alignment as 4096; 4160 only has 64 bytes.
     for args in [(_HostTensor(), 1.0, 4), (_HostTensor(12288), 2.0, 4),
                  (_HostTensor(shape=(8,)), 1.0, 4), (_HostTensor(4160), 1.0, 4),
+                 (_HostTensor(4100), 1.0, 4), (_HostTensor(4104), 1.0, 4),
                  (_HostTensor(), 1.0, 5), (_HostTensor(), np.float64(1.0), 4)]:
         ct.launch(None, (1,), _kernel, args)
 
     assert _launch_kinds(flat_backend) == [
-        "launch", "launch_flat", "launch", "launch", "launch", "launch"]
+        "launch", "launch_flat", "launch", "launch_flat",
+        "launch", "launch_flat", "launch", "launch"]
     assert ("launch_flat", (12288, 16, 1, 2.0)) in flat_backend.calls
 
 
@@ -280,6 +281,39 @@ def test_native_caches_reuse_alternate_options(frontend, backend):
 
     assert len(caches) == 2
     assert [cache.lookups for cache in caches] == [2, 1]
+
+
+def test_native_launch_options_are_prepared_per_scope(backend):
+    prepared = []
+    launched = []
+    caches = []
+
+    class NativeCache:
+        def launch(self, args, stream, grid, options):
+            launched.append(options)
+            return True
+
+    def make_cache(constants, limit):
+        cache = NativeCache()
+        caches.append(cache)
+        return cache
+
+    def prepare(options):
+        threads = options["threads"]
+        prepared.append(threads)
+        return threads
+
+    backend.make_launch_cache = make_cache
+    backend.prepare_native_launch_options = prepare
+    backend.normalize_options = lambda options: ()
+    for threads in (1, 2):
+        with ct.backend_options({"threads": threads}):
+            for _ in range(2):
+                ct.launch(None, (1,), _kernel, _args())
+
+    assert len(caches) == 1
+    assert prepared == [1, 2]
+    assert launched == [1, 1, 2, 2]
 
 
 def test_native_cache_memo_is_a_consistent_snapshot(backend):

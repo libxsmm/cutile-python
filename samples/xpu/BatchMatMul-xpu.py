@@ -76,10 +76,7 @@ if __name__ == "__main__":
     K_DIM = 256
     N_DIM = 1024
 
-    options = {
-        "wg_m": 128, "wg_n": 256,
-        "sg_m": 64, "sg_n": 32,
-    }
+    options = {"block_threads": 256}
 
     # --- Test Case 1: Standard BMM (float16) ---
     print("\n--- Test 1: Standard BMM (float16) ---")

@@ -150,10 +150,7 @@ def invoke_fused_moe_kernel(
     # --- Build XPU compile options ---
     # The XPU backend derives the launch block from work-group and subgroup tiles.
     launch_options = {
-        "wg_m": tile_m,
-        "wg_n": tile_n,
-        "sg_m": tile_m,
-        "sg_n": tile_n,
+        "block_threads": 16,
         **(options or {}),
     }
 

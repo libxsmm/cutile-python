@@ -49,7 +49,11 @@ from .._custom import current_options
 from .._native import BYTECODE_VERSION
 from .._native import compiler as native_compiler
 from .._native import file_fingerprint, identity_digest, invoke
-from .._signature import ArrayArgument, check_argument, runtime_parameters, scalar_format
+from .._signature import (
+    DEFAULT_BASE_ADDRESS_ALIGNMENT, ArrayArgument, check_argument, runtime_parameters,
+    scalar_format,
+)
+from .._signature import argument_packer as _argument_packer
 from .._util import bool_option, check_options, normalize_dims
 from .._util import synchronize_stream as synchronize
 
@@ -72,6 +76,11 @@ def normalize_options(options: Mapping[str, Any]) -> Options:
     check_options("CPU", options, _OPTIONS)
     return Options(
         assume_in_bounds=bool_option("CPU", options, "assume_in_bounds", False))
+
+
+def prepare_native_launch_options(options: Mapping[str, Any]) -> int:
+    """The worker count selected by ``num_cpu_threads``; 0 uses OpenMP's default."""
+    return operator.index(options.get("num_cpu_threads", 0))
 
 
 @functools.lru_cache(maxsize=1)
@@ -128,12 +137,6 @@ def compile(bytecode: bytes, signature, options: Options) -> bytes:
             os.environ.get("MLIR_ENABLE_DUMP") == "1")
 
 
-def _argument_packer(formats) -> struct.Struct:
-    """Match TileIRToMLIR's eight-byte slots without scalar alignment gaps."""
-    return struct.Struct("@" + "".join(
-        f"{fmt}{8 - struct.calcsize(fmt)}x" for fmt in formats))
-
-
 def _argument_formats(parameters) -> list[str]:
     """Struct formats of the flat native ABI: a pointer, sizes and strides per array."""
     formats = []
@@ -156,7 +159,7 @@ class _Loaded(NamedTuple):
 def make_launch_cache(constants, limit):
     from ._cpu import LaunchCache
 
-    return LaunchCache(constants, limit)
+    return LaunchCache(constants, limit, DEFAULT_BASE_ADDRESS_ALIGNMENT)
 
 
 def load(binary: bytes, signature, options: Options) -> _Loaded:
@@ -199,5 +202,5 @@ def launch_flat(loaded: _Loaded, stream, grid, values):
     """Run a loaded kernel with arguments already flattened as by ``launch``."""
     synchronize(stream)
     dimensions = tuple(operator.index(value) for value in normalize_dims(grid))
-    threads = operator.index(current_options().get("num_cpu_threads", 0))
+    threads = prepare_native_launch_options(current_options())
     loaded.kernel.launch(loaded.packer.pack(*values), dimensions, threads)

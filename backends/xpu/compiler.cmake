@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) <2026> Intel Corporation. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+
 if(NOT OCLOC_FOUND OR LLVM_BUILD_LLVM_DYLIB)
     message(FATAL_ERROR "The XPU compiler requires MLIR's in-process libocloc support")
 endif()

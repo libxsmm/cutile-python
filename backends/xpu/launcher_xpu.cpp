@@ -8,14 +8,15 @@
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
+#include <sycl/ext/oneapi/backend/level_zero.hpp>
 
 #include "../launch.h"
 
 #include <array>
 #include <cstdio>
-#include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -63,104 +64,85 @@ private:
   T value = nullptr;
 };
 
-using Parameter = cutile::launch::Slot;
-
-std::vector<Parameter> marshalArguments(nb::iterable arguments) {
-  std::vector<Parameter> params;
-  for (nb::handle argument : arguments) {
-    if (nb::isinstance<nb::bytes>(argument)) {
-      nb::bytes scalar(argument);
-      if (scalar.size() != 1 && scalar.size() != 2 && scalar.size() != 4 &&
-          scalar.size() != 8)
-        throw nb::value_error(
-            "scalar arguments must contain 1, 2, 4, or 8 bytes");
-      uint64_t value = 0;
-      std::memcpy(&value, scalar.data(), scalar.size());
-      params.push_back({value, scalar.size()});
-      continue;
-    }
-    if (!nb::isinstance<nb::tuple>(argument))
-      throw nb::type_error("kernel arguments must be bytes scalars or (data, "
-                           "shape, strides) memref tuples");
-    nb::tuple memref(argument);
-    if (memref.size() != 3)
-      throw nb::value_error("memref arguments must be (data, shape, strides)");
-    const uintptr_t data = nb::cast<uintptr_t>(memref[0]);
-    const auto shape = nb::cast<std::vector<int64_t>>(memref[1]);
-    const auto strides = nb::cast<std::vector<int64_t>>(memref[2]);
-    if (shape.size() != strides.size())
-      throw nb::value_error("memref shape and strides must have equal length");
-    params.push_back({data, sizeof(uintptr_t)});
-    params.push_back({data, sizeof(uintptr_t)});
-    params.push_back({0, sizeof(int64_t)});
-    for (int64_t size : shape) {
-      if (size < 0)
-        throw nb::value_error("memref sizes must be non-negative");
-      params.push_back({static_cast<uint64_t>(size), sizeof(int64_t)});
-    }
-    for (int64_t stride : strides) {
-      if (stride < 0)
-        throw nb::value_error("memref strides must be non-negative");
-      params.push_back({static_cast<uint64_t>(stride), sizeof(int64_t)});
-    }
-  }
-  return params;
+nb::object resolveStream(nb::handle stream) {
+  nb::object xpu = nb::module_::import_("torch.xpu");
+  if (stream.is_none() ||
+      (PyLong_Check(stream.ptr()) && cutile::launch::index(stream) == 0))
+    return xpu.attr("current_stream")(0);
+  if (!nb::isinstance(stream, xpu.attr("Stream")))
+    throw nb::type_error("XPU stream must be a torch.xpu.Stream, None, or 0");
+  if (nb::cast<int>(stream.attr("device").attr("index")) != 0)
+    throw nb::value_error("XPU stream must be on xpu:0");
+  return nb::borrow(stream);
 }
 
 class XpuKernel {
 public:
   static constexpr bool memref = true;
   static constexpr int device = nb::device::oneapi::value;
-  using Arguments = std::vector<Parameter>;
+  using Arguments = std::vector<uint64_t>;
 
-  XpuKernel(nb::bytes moduleBlob, std::string kernelName)
+  XpuKernel(nb::bytes moduleBlob, std::string kernelName,
+            const std::array<int64_t, 3> &blockSize,
+            std::vector<size_t> argumentSizes)
       : blob(moduleBlob.c_str(), moduleBlob.size()),
-        name(std::move(kernelName)) {
-    if (blob.empty())
-      throw nb::value_error("module_blob must not be empty");
-    if (name.empty())
-      throw nb::value_error("kernel_name must not be empty");
+        name(std::move(kernelName)), sizes(std::move(argumentSizes)) {
+    for (size_t axis = 0; axis < block.size(); ++axis) {
+      if (blockSize[axis] <= 0 ||
+          blockSize[axis] > std::numeric_limits<uint32_t>::max())
+        throw nb::value_error(
+            "XPU block dimensions must be positive uint32 values");
+      block[axis] = static_cast<uint32_t>(blockSize[axis]);
+    }
+    for (size_t size : sizes)
+      if (size != 1 && size != 2 && size != 4 && size != 8)
+        throw nb::value_error("invalid XPU argument slot size");
   }
 
-  void launch(nb::iterable arguments, const std::array<int64_t, 3> &grid,
-              const std::array<int64_t, 3> &block) {
-    auto params = marshalArguments(arguments);
-    run(params, grid, block);
+  void launch(nb::bytes arguments, const std::array<int64_t, 3> &grid,
+              nb::handle stream) {
+    if (arguments.size() % 8 || arguments.size() / 8 != sizes.size())
+      throw nb::value_error(
+          "XPU argument buffer size does not match the kernel");
+    const char *data = arguments.c_str();
+    run(grid, stream, [&](size_t index) { return data + 8 * index; });
   }
 
-  void launchNative(const std::vector<Parameter> &params,
-                    const std::array<int64_t, 3> &grid, nb::handle,
-                    nb::handle loaded) {
-    run(params, grid, nb::cast<std::array<int64_t, 3>>(loaded.attr("block")));
+  void launchNative(const Arguments &params, const std::array<int64_t, 3> &grid,
+                    nb::handle, nb::handle stream) {
+    run(grid, stream, [&](size_t index) { return &params[index]; });
   }
+
+  size_t argumentSlots() const { return sizes.size(); }
 
 private:
-  void run(const std::vector<Parameter> &params,
-           const std::array<int64_t, 3> &grid,
-           const std::array<int64_t, 3> &block) {
+  template <typename ArgumentAt>
+  void run(const std::array<int64_t, 3> &grid, nb::handle stream,
+           ArgumentAt argumentAt) {
     for (int64_t value : grid)
       if (value < 0 || value > std::numeric_limits<uint32_t>::max())
         throw nb::value_error(
             "XPU grid dimensions must be nonnegative uint32 values");
-    for (int64_t value : block)
-      if (value <= 0 || value > std::numeric_limits<uint32_t>::max())
-        throw nb::value_error(
-            "XPU block dimensions must be positive uint32 values");
     if (grid[0] == 0 || grid[1] == 0 || grid[2] == 0)
       return;
 
+    auto owner = resolveStream(stream);
+    auto queuePointer = nb::cast<uintptr_t>(owner.attr("sycl_queue"));
+    if (!queuePointer)
+      throw nb::value_error("XPU stream has no SYCL queue");
+    auto &queue = *reinterpret_cast<sycl::queue *>(queuePointer);
     nb::gil_scoped_release release;
-    // Kernel arguments are mutable Level Zero state, so serialize each kernel.
+    constexpr auto backend = sycl::backend::ext_oneapi_level_zero;
+    if (queue.get_backend() != backend)
+      throw nb::value_error("XPU stream must use the Level Zero backend");
+    auto syclContext = queue.get_context();
+    auto syclDevice = queue.get_device();
+    queue.wait_and_throw();
     std::lock_guard<std::mutex> lock(mutex);
-    ensureLoaded();
-    if (params.size() != parameterCount)
-      throw nb::value_error(
-          "XPU argument count does not match the compiled kernel");
-    ZE_CHECK(
-        zeKernelSetGroupSize(function.get(), block[0], block[1], block[2]));
-    for (uint32_t index = 0; index < params.size(); ++index)
-      ZE_CHECK(zeKernelSetArgumentValue(
-          function.get(), index, params[index].size, &params[index].value));
+    ensureLoaded(syclContext, syclDevice);
+    for (uint32_t index = 0; index < sizes.size(); ++index)
+      ZE_CHECK(zeKernelSetArgumentValue(function.get(), index, sizes[index],
+                                        argumentAt(index)));
     ze_group_count_t groups{static_cast<uint32_t>(grid[0]),
                             static_cast<uint32_t>(grid[1]),
                             static_cast<uint32_t>(grid[2])};
@@ -169,33 +151,21 @@ private:
     ZE_CHECK(zeCommandListHostSynchronize(commands.get(), UINT64_MAX));
   }
 
-private:
-  void ensureLoaded() {
-    if (function.get())
+  void ensureLoaded(const sycl::context &syclContext,
+                    const sycl::device &syclDevice) {
+    if (function.get() && syclContext == *contextOwner &&
+        syclDevice == *deviceOwner)
       return;
-    ZE_CHECK(zeInit(ZE_INIT_FLAG_GPU_ONLY));
-    uint32_t count = 0;
-    ZE_CHECK(zeDriverGet(&count, nullptr));
-    if (count == 0)
-      throw std::runtime_error(
-          "XPU backend: no Level Zero GPU driver is available");
-    std::vector<ze_driver_handle_t> drivers(count);
-    ZE_CHECK(zeDriverGet(&count, drivers.data()));
-    ze_driver_handle_t driver = drivers.front();
-    // Count-only Level Zero queries require a fresh output count.
-    count = 0;
-    ZE_CHECK(zeDeviceGet(driver, &count, nullptr));
-    if (count == 0)
-      throw std::runtime_error(
-          "XPU backend: no Level Zero GPU device is available");
-    std::vector<ze_device_handle_t> devices(count);
-    ZE_CHECK(zeDeviceGet(driver, &count, devices.data()));
-    ze_device_handle_t device = devices.front();
+    constexpr auto backend = sycl::backend::ext_oneapi_level_zero;
+    auto context = sycl::get_native<backend>(syclContext);
+    auto device = sycl::get_native<backend>(syclDevice);
+    if (function.get()) {
+      if (context != loadedContext || device != loadedDevice)
+        throw nb::value_error(
+            "XPU kernel was loaded for a different context or device");
+      return;
+    }
 
-    Handle<ze_context_handle_t, zeContextDestroy> newContext;
-    ze_context_desc_t contextDesc{};
-    contextDesc.stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC;
-    ZE_CHECK(zeContextCreate(driver, &contextDesc, newContext.put()));
     Handle<ze_module_handle_t, zeModuleDestroy> newModule;
     Handle<ze_module_build_log_handle_t, zeModuleBuildLogDestroy> buildLog;
     ze_module_desc_t moduleDesc{};
@@ -203,17 +173,22 @@ private:
     moduleDesc.format = ZE_MODULE_FORMAT_NATIVE;
     moduleDesc.inputSize = blob.size();
     moduleDesc.pInputModule = reinterpret_cast<const uint8_t *>(blob.data());
-    ze_result_t result = zeModuleCreate(newContext.get(), device, &moduleDesc,
+    ze_result_t result = zeModuleCreate(context, device, &moduleDesc,
                                         newModule.put(), buildLog.put());
     if (result != ZE_RESULT_SUCCESS) {
       std::string detail;
       if (buildLog.get()) {
         size_t size = 0;
-        ZE_CHECK(zeModuleBuildLogGetString(buildLog.get(), &size, nullptr));
-        detail.resize(size);
-        if (size)
-          ZE_CHECK(
-              zeModuleBuildLogGetString(buildLog.get(), &size, detail.data()));
+        if (zeModuleBuildLogGetString(buildLog.get(), &size, nullptr) ==
+                ZE_RESULT_SUCCESS &&
+            size) {
+          detail.resize(size);
+          if (zeModuleBuildLogGetString(buildLog.get(), &size, detail.data()) !=
+              ZE_RESULT_SUCCESS)
+            detail.clear();
+          else if (!detail.empty() && detail.back() == '\0')
+            detail.pop_back();
+        }
       }
       check(result, "zeModuleCreate", detail);
     }
@@ -225,8 +200,13 @@ private:
     ze_kernel_properties_t properties{};
     properties.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
     ZE_CHECK(zeKernelGetProperties(newFunction.get(), &properties));
+    if (properties.numKernelArgs != sizes.size())
+      throw nb::value_error(
+          "XPU argument count does not match the compiled kernel");
+    ZE_CHECK(
+        zeKernelSetGroupSize(newFunction.get(), block[0], block[1], block[2]));
 
-    count = 0;
+    uint32_t count = 0;
     ZE_CHECK(zeDeviceGetCommandQueueGroupProperties(device, &count, nullptr));
     std::vector<ze_command_queue_group_properties_t> queues(count);
     for (auto &queue : queues)
@@ -246,20 +226,26 @@ private:
     queueDesc.ordinal = ordinal;
     queueDesc.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
     queueDesc.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
-    ZE_CHECK(zeCommandListCreateImmediate(newContext.get(), device, &queueDesc,
+    ZE_CHECK(zeCommandListCreateImmediate(context, device, &queueDesc,
                                           newCommands.put()));
-    context.swap(newContext);
+    contextOwner.emplace(syclContext);
+    deviceOwner.emplace(syclDevice);
+    loadedContext = context;
+    loadedDevice = device;
     module.swap(newModule);
     function.swap(newFunction);
     commands.swap(newCommands);
-    parameterCount = properties.numKernelArgs;
   }
 
   std::string blob;
   std::string name;
+  std::array<uint32_t, 3> block;
+  std::vector<size_t> sizes;
   std::mutex mutex;
-  uint32_t parameterCount = 0;
-  Handle<ze_context_handle_t, zeContextDestroy> context;
+  std::optional<sycl::context> contextOwner;
+  std::optional<sycl::device> deviceOwner;
+  ze_context_handle_t loadedContext = nullptr;
+  ze_device_handle_t loadedDevice = nullptr;
   Handle<ze_module_handle_t, zeModuleDestroy> module;
   Handle<ze_kernel_handle_t, zeKernelDestroy> function;
   Handle<ze_command_list_handle_t, zeCommandListDestroy> commands;
@@ -269,11 +255,14 @@ private:
 
 NB_MODULE(_level_zero, module) {
   cutile::launch::bindCache<XpuKernel>(module);
+  module.def(
+      "synchronize",
+      [](nb::handle stream) { resolveStream(stream).attr("synchronize")(); },
+      "stream"_a.none());
   nb::class_<XpuKernel>(module, "Kernel")
-      .def(nb::init<nb::bytes, std::string>(), "module_blob"_a, "kernel_name"_a)
+      .def(nb::init<nb::bytes, std::string, std::array<int64_t, 3>,
+                    std::vector<size_t>>(),
+           "module_blob"_a, "kernel_name"_a, "block_size"_a, "argument_sizes"_a)
       .def("launch", &XpuKernel::launch, "arguments"_a, "grid_size"_a,
-           "block_size"_a);
-  module.def("_kernel_parameter_count", [](nb::iterable arguments) {
-    return marshalArguments(arguments).size();
-  });
+           "stream"_a.none());
 }

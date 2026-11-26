@@ -23,7 +23,8 @@ from cuda.tile.compilation import ConstantConstraint, KernelSignature, mangle_ke
 from cutile_cache._cache import cache_key, cache_lookup, cache_store, evict_lru
 
 from ._signature import (
-    ArrayArgument, array_metadata, build_signature, constant_key, constant_parameters,
+    DEFAULT_BASE_ADDRESS_ALIGNMENT, ArrayArgument, array_metadata, build_signature,
+    constant_key, constant_parameters,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,7 +66,9 @@ class Backend(Protocol):
         provide a native cache for repeated launches. Its ``launch`` returns
         ``True`` on execution, ``None`` for unsupported arguments, or an opaque
         layout token on a miss. ``insert(args, loaded, token)`` must reject
-        layouts that changed since that lookup."""
+        layouts that changed since that lookup. By default the cache receives
+        the scoped options mapping; ``prepare_native_launch_options(options)``
+        may provide a launch-only value instead."""
 
     def synchronize(self, stream: Any) -> None:
         """Wait for work queued on ``stream``."""
@@ -150,7 +153,7 @@ def backend_options(options):
     backend's ``num_cpu_threads``, only apply when launching.
     """
     previous = getattr(_tls, "options", None)
-    _tls.options = dict(options or {})
+    _tls.options = MappingProxyType(dict(options or {}))
     try:
         yield
     finally:
@@ -162,14 +165,20 @@ def current_options():
     return getattr(_tls, "options", None) or _NO_OPTIONS
 
 
-def _normalized_options(backend):
+def _backend_options(backend):
     options = current_options()
     memo = getattr(_tls, "normalized", None)
     if memo is not None and memo[0] is backend and memo[1] is options:
-        return memo[2]
+        return memo
     normalized = backend.normalize_options(options)
-    _tls.normalized = (backend, options, normalized)
-    return normalized
+    prepare = getattr(backend, "prepare_native_launch_options", None)
+    memo = (backend, options, normalized, options if prepare is None else prepare(options))
+    _tls.normalized = memo
+    return memo
+
+
+def _normalized_options(backend):
+    return _backend_options(backend)[2]
 
 
 @dataclass(frozen=True, eq=False)
@@ -251,13 +260,13 @@ def _describe(constants, args) -> tuple:
 
 
 def _argument_key(value, constant: bool, array: ArrayArgument | None):
-    """Everything about ``value`` that a signature builder may depend on."""
+    """The dependencies of the default signature builder."""
     if constant:
         return constant_key(value)
     if array is None:
         return type(value)
-    pointer = array.pointer
-    return array.dtype, array.shape, array.strides, pointer & -pointer
+    return (array.dtype, array.shape, array.strides,
+            array.pointer % DEFAULT_BASE_ADDRESS_ALIGNMENT == 0)
 
 
 _SCALAR_TYPES = (int, float, bool)
@@ -292,7 +301,7 @@ def _flat_arguments(backend, constants, args):
                 shape = tuple(map(int, value.shape))
                 strides = tuple(map(int, value.stride()))
             key.append((value.dtype, getattr(value, "device", "cpu"), shape, strides,
-                        pointer & -pointer))
+                          pointer % DEFAULT_BASE_ADDRESS_ALIGNMENT == 0))
             values.append(pointer)
             values += shape
             values += strides
@@ -431,7 +440,8 @@ def launch(stream, grid, kernel, kernel_args, /, **options):
     native = None
     factory = getattr(backend, "make_launch_cache", None)
     if factory is not None:
-        native_key = (backend, _normalized_options(backend))
+        _, _, normalized, launch_options = _backend_options(backend)
+        native_key = (backend, normalized)
         memo = cache.native_launch
         if memo is not None and memo[0] == native_key:
             native = memo[1]
@@ -444,7 +454,7 @@ def launch(stream, grid, kernel, kernel_args, /, **options):
                     if len(cache.native_launches) > 4:
                         cache.native_launches.popitem(last=False)
                 cache.native_launch = (native_key, native)
-        native_result = native.launch(args, stream, grid, current_options())
+        native_result = native.launch(args, stream, grid, launch_options)
         if native_result is True:
             return
         if native_result is None:

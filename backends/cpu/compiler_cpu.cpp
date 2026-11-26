@@ -147,18 +147,6 @@ lowerToLLVM(Compilation &compilation, mlir::ModuleOp module,
   return result;
 }
 
-static void writeFile(llvm::StringRef path, llvm::StringRef data) {
-  std::error_code error;
-  llvm::raw_fd_ostream output(path, error);
-  if (error)
-    throw std::runtime_error("cuTile compiler: " + path.str() + ": " +
-                             error.message());
-  output << data;
-  output.close();
-  if (output.has_error())
-    throw std::runtime_error("cuTile compiler: unable to write " + path.str());
-}
-
 // Resolve by SONAME: a symbol address would name an interposer such as an
 // LD_PRELOADed allocator instead of the system library.
 static std::string loadedLibrary(const char *soname) {

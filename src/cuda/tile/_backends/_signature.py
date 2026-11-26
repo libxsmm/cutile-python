@@ -33,6 +33,12 @@ _SCALAR_FORMATS = {
 }
 
 
+def argument_packer(formats) -> struct.Struct:
+    """Pack native arguments into eight-byte slots without alignment gaps."""
+    return struct.Struct("@" + "".join(
+        f"{fmt}{8 - struct.calcsize(fmt)}x" for fmt in formats))
+
+
 def constant_key(value):
     """Preserve the type and float bits used by ConstantConstraint and mangling."""
     return type(value), struct.pack("=d", value) if isinstance(value, float) else value
@@ -222,8 +228,12 @@ def _requires_cutile_python_v2(parameter) -> bool:
             and any(size is not None for size in parameter.shape_constant))
 
 
+DEFAULT_BASE_ADDRESS_ALIGNMENT = 16
+
+
 def build_signature(kernel, args, *, calling_convention=None,
-                    base_addr_divisible_by=16, symbol=None) -> KernelSignature:
+                    base_addr_divisible_by=DEFAULT_BASE_ADDRESS_ALIGNMENT,
+                    symbol=None) -> KernelSignature:
     """The signature the CUDA launcher derives for ``args``, for any backend.
 
     Without ``calling_convention``, as for CUDA launches, size-one dimensions

@@ -47,5 +47,6 @@ private:
 };
 
 std::string printModule(mlir::ModuleOp module);
+void writeFile(llvm::StringRef path, llvm::StringRef data);
 
 } // namespace cutile

@@ -254,10 +254,7 @@ def cutile_block_scaled_matmul(A: torch.Tensor, A_scale: torch.Tensor,
     # The `block_scaled_matmul_kernel` is launched with the calculated grid dimensions.
     # `tm`, `tn`, and `tk` are passed as Constant integers to the kernel.
     options = {
-        "wg_m": tm,
-        "wg_n": tn,
-        "sg_m": 64,
-        "sg_n": 32,
+        "block_threads": (tm // 64) * (tn // 32) * 16,
         "assume_in_bounds": True,
     }
     with ct.backend_options(options):

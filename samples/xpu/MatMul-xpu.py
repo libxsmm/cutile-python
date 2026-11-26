@@ -114,10 +114,7 @@ if __name__ == "__main__":
     K_dim = 4096
 
     device = "xpu"
-    options = {
-        "wg_m": 256, "wg_n": 256,
-        "sg_m": 64, "sg_n": 32,
-    }
+    options = {"block_threads": 512}
     atol, rtol = 1e-2, 1e-2
 
     # --- Test Case 1: float16 (Half-Precision) ---
@@ -129,8 +126,7 @@ if __name__ == "__main__":
     print(f"Input B shape: {B_fp16.shape}, dtype: {B_fp16.dtype}")
 
     # Perform matrix multiplication using the cuTile wrapper function.
-    with ct.backend_options(options):
-        C_fp32_cutile = cutile_matmul(A_fp16, B_fp16, options)
+    C_fp32_cutile = cutile_matmul(A_fp16, B_fp16, options)
     print(f"cuTile Output C shape: {C_fp32_cutile.shape}, dtype: {C_fp32_cutile.dtype}")
     if args.correctness_check:
         torch.testing.assert_close(

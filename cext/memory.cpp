@@ -96,4 +96,15 @@ extern "C" int memcmp(const void* a, const void* b, size_t n) {
 }
 
 #pragma optimize("", on)
+#elif defined(__linux__)
+extern "C"
+#if defined(__GNUC__) && !defined(__clang__)
+    __attribute__((optimize("-fno-tree-loop-distribute-patterns")))
+#endif
+    void *memset(void *dst, int c, size_t n) noexcept {
+  unsigned char *dst_c = static_cast<unsigned char *>(dst);
+  for (size_t i = 0; i < n; ++i)
+    dst_c[i] = static_cast<unsigned char>(c);
+  return dst;
+}
 #endif

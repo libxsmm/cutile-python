@@ -3,7 +3,7 @@
 
 # Intel XPU backend
 
-Use the XPU backend to run cuTile kernels on Intel GPUs (BMG) through Level Zero.
+Use the XPU backend to run cuTile kernels on Intel GPUs through Level Zero.
 This is experimental: operation coverage and performance are limited, and some
 examples may fail to compile or produce incorrect results. Run correctness
 checks for the kernels and shapes you intend to use.
@@ -15,10 +15,10 @@ shared with CPU.
 
 - Linux x86-64 and Python 3.12 for the XPU dependency group.
 - Git and [uv](https://docs.astral.sh/uv/getting-started/installation/).
-- GCC, Clang, and LLD. Clang/LLD build LLVM/MLIR; GCC builds cuTile's extensions,
-  because `_cext` does not build with Clang on Linux.
+- Clang and LLD for LLVM/MLIR. The cuTile extensions can use Clang or GCC.
 - Intel GPU software: Level Zero development headers and loader, the offline
   compiler libraries (`libocloc`) and `ocloc_api.h` development header.
+- SYCL headers and a SYCL runtime compatible with the PyTorch XPU build.
 - An Intel GPU and its driver to run kernels; a device is not required to build.
 
 No NVIDIA GPU, CUDA driver, or system CUDA Toolkit is required. The build group
@@ -39,8 +39,10 @@ CUTILE_BUILD_VARIANT=xpu uv sync --group xpu --no-build-isolation-package cuda-t
 
 Replace the Intel script paths with your installation paths. Initialize the
 Intel environment once in each fresh shell. Without these scripts, set
-`LEVEL_ZERO_DIR` to the Level Zero installation root and make the Intel GPU
-tools, including `ocloc`, available on `PATH`.
+`LEVEL_ZERO_DIR` and `CMPLR_ROOT` to the Level Zero and SYCL SDK roots. Put
+`ocloc` on `PATH`, add the directory containing `ocloc_api.h` to `CPATH`,
+and add the directory containing `libocloc.so` to `LIBRARY_PATH` or
+`LD_LIBRARY_PATH`. The loader must be able to find the shared libraries at runtime.
 
 Configuration fetches pinned, SHA-256-verified archives of TileIRToMLIR and its
 CUDA Tile dependency. No submodule setup is needed.
@@ -88,9 +90,10 @@ When adapting a CUDA program:
 3. Validate tile-alignment requirements. Reshape or pad inputs when necessary.
 4. Avoid CAS spin loops and lock-based atomic accumulation.
 
-Launches wait for the caller's stream and complete before returning. Only
-Level Zero device 0 (`xpu:0`) is supported; select the visible device with
-`ZE_AFFINITY_MASK` before starting Python. Arrays on other devices are rejected.
+Launches use the PyTorch stream's Level Zero context. They wait for the stream
+and complete before returning. Pass `None` or `0` to use the current `xpu:0`
+stream. Only `xpu:0` is supported; select the visible device with
+`ZE_AFFINITY_MASK` before starting Python.
 `ct.set_backend(None)` explicitly restores the CUDA launch path.
 
 ### Configure the launch
@@ -100,18 +103,19 @@ Use `ct.backend_options({...})` around launches:
 | Option | Default | Effect |
 | --- | --- | --- |
 | `block_threads` | `(512, 1, 1)` | Launch block dimensions. |
-| `wg_m`, `wg_n`, `sg_m`, `sg_n` | Unset | Derive the launch block from tile sizes. Supply all four instead of `block_threads`; work-group sizes must be positive multiples of subgroup sizes. |
 | `assume_in_bounds` | `False` | Skip tile load/store bounds checks; requires all accesses to be in bounds. |
 | `xegpu_op_level` | `"workgroup"` | Initial XeGPU level: `"workgroup"`, `"subgroup"`, or `"lane"`. |
 | `large_register_file` | `True` | Enable the large register file. |
 
-Set `CUTILE_XPU_ARCH` before importing the backend to select `b70` (default),
-`b50`, or `pvc`; choose the target that matches your GPU.
+The compiler selects `bmg` or `pvc` from the PCI device ID of `xpu:0`. For offline
+compilation or to override detection, set `CUTILE_XPU_ARCH` to the XeGPU product
+name before the first compile or launch.
 
 ### Diagnose a problem
 
 If a kernel fails, first check its input alignment and tile sizes against the
-corresponding sample. Set `CUTILE_XPU_DUMP_MLIR` to inspect the generated MLIR.
+corresponding sample. Set `CUTILE_XPU_DUMP_MLIR` to a file path to save the MLIR
+before XeVM lowering on a compiler cache miss.
 Driver and launch errors raise `RuntimeError`, with module build logs when
 available. A successful launch is not a substitute for checking the output.
 
@@ -122,10 +126,7 @@ backend tests:
 
 ```bash
 uv pip install pytest pytest-benchmark pytest-env
-python -m pytest backends/xpu
+python -m pytest backends/xpu backends/test/test_native_compiler.py
 ```
 
-Tests requiring a different native build variant are skipped.
-
-For the compiler pipeline, memref ABI, and Level Zero resource ownership, see the
-[XPU entry module](../../src/cuda/tile/_backends/xpu/__init__.py).
+These tests require no GPU and skip cases for other build variants.

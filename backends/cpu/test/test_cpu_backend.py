@@ -18,7 +18,7 @@ import cuda.tile as ct
 from cuda.tile import _backends as _backend
 from cuda.tile._backends import _custom, cpu
 from cuda.tile._backends._signature import (
-    build_signature, constant_parameters, runtime_parameters,
+    DEFAULT_BASE_ADDRESS_ALIGNMENT, build_signature, constant_parameters, runtime_parameters,
 )
 from cuda.tile._exception import TypeCheckingError
 import numpy as np
@@ -534,7 +534,7 @@ def test_native_cache_reads_current_pointers_and_scalars(launch_cache):
     cache, _ = launch_cache(_scalar_store, args)
     for flag, scale, count in ((True, 2.5, 3), (False, -3.0, -4)):
         out = torch.empty(17)[1:]
-        assert cache.launch((out, flag, scale, count), None, (1,), {})
+        assert cache.launch((out, flag, scale, count), None, (1,), 0)
         assert out[0].item() == (scale * count if flag else -scale)
 
 
@@ -544,15 +544,30 @@ def test_native_cache_rejects_changed_layouts_and_devices(launch_cache):
     for replacement in (torch.empty(8), torch.empty(32)[::2],
                         torch.empty(16, dtype=torch.int32),
                         torch.empty(16, device="meta"), args[0].reshape(4, 4)):
-        assert cache.launch((replacement, *args[1:]), None, (1,), {}) is not True
+        assert cache.launch((replacement, *args[1:]), None, (1,), 0) is not True
     assert len(cache) == 1
+
+
+def test_native_cache_reuses_default_alignment_class(launch_cache):
+    alignment = DEFAULT_BASE_ADDRESS_ALIGNMENT
+    storage = torch.empty(4 * alignment)
+    step = alignment // storage.element_size()
+    offset = (-storage.data_ptr() % (2 * alignment)) // storage.element_size()
+    aligned = storage[offset:offset + 16]
+    less_aligned = storage[offset + step:offset + step + 16]
+    unaligned = storage[offset + 1:offset + 17]
+    scalars = (True, 2.0, 3)
+    cache, _ = launch_cache(_scalar_store, (aligned, *scalars))
+    assert cache.launch((less_aligned, *scalars), None, (1,), 0) is True
+    assert less_aligned[0].item() == 6.0
+    assert isinstance(cache.launch((unaligned, *scalars), None, (1,), 0), bytes)
 
 
 @pytest.mark.parametrize("count", [-(1 << 31) - 1, 1 << 31, 1 << 100])
 def test_native_cache_falls_back_on_scalar_overflow(launch_cache, count):
     args = (torch.empty(16), True, 1.5, 1)
     cache, _ = launch_cache(_scalar_store, args)
-    assert not cache.launch((*args[:3], count), None, (1,), {})
+    assert not cache.launch((*args[:3], count), None, (1,), 0)
     with pytest.raises((struct.error, OverflowError)):
         ct.launch(None, (1,), _scalar_store, (*args[:3], count))
 
@@ -568,10 +583,10 @@ def test_native_cache_integer_packing_matches_abi(launch_cache, annotation, bits
     out = torch.empty(16, dtype=torch.int64)
     cache, _ = launch_cache(store, (out, low))
     for value in (low, high):
-        assert cache.launch((out, value), None, (1,), {})
+        assert cache.launch((out, value), None, (1,), 0)
         assert out[0].item() == value
     for value in (low - 1, high + 1):
-        assert not cache.launch((out, value), None, (1,), {})
+        assert not cache.launch((out, value), None, (1,), 0)
 
 
 @pytest.mark.parametrize("grid", [(), (-1,), (1, 1, 1, 1), (1 << 31,)])
@@ -579,7 +594,7 @@ def test_native_cache_validates_grid(launch_cache, grid):
     args = (torch.empty(16), True, 1.5, 1)
     cache, _ = launch_cache(_scalar_store, args)
     with pytest.raises(ValueError):
-        cache.launch(args, None, grid, {})
+        cache.launch(args, None, grid, 0)
 
 
 def test_native_cache_synchronizes_stream_and_checks_threads(launch_cache):
@@ -587,12 +602,14 @@ def test_native_cache_synchronizes_stream_and_checks_threads(launch_cache):
     cache, _ = launch_cache(_scalar_store, args)
     calls = []
     stream = SimpleNamespace(synchronize=lambda: calls.append("sync"))
-    assert cache.launch(args, stream, (1,), {"num_cpu_threads": 1})
+    assert cache.launch(args, stream, (1,), 1)
     assert calls == ["sync"]
+    assert cache.launch(args, None, (1,), cpu.prepare_native_launch_options({}))
     with pytest.raises(ValueError, match="num_cpu_threads"):
-        cache.launch(args, None, (1,), {"num_cpu_threads": -1})
+        cache.launch(args, stream, (1,), -1)
+    assert calls == ["sync", "sync"]
     with pytest.raises(TypeError, match="synchronize"):
-        cache.launch(args, object(), (1,), {})
+        cache.launch(args, object(), (1,), 0)
 
 
 def test_native_cache_supports_concurrent_launches(launch_cache):
@@ -601,7 +618,7 @@ def test_native_cache_supports_concurrent_launches(launch_cache):
 
     def run(value):
         out = torch.empty(17)[1:]
-        assert cache.launch((out, True, 2.0, value), None, (1,), {})
+        assert cache.launch((out, True, 2.0, value), None, (1,), 0)
         return out[0].item()
 
     with ThreadPoolExecutor(max_workers=4) as executor:
@@ -630,10 +647,10 @@ def test_native_cache_constants_and_lru(launch_cache):
         _backend.launch_compiled(None, (0,), compiled, args)
         cache.insert(args, compiled.loaded)
     assert len(cache) == 2
-    assert isinstance(cache.launch((out, 0.0), None, (1,), {}), bytes)
-    assert cache.launch((out, -0.0), None, (1,), {})
+    assert isinstance(cache.launch((out, 0.0), None, (1,), 0), bytes)
+    assert cache.launch((out, -0.0), None, (1,), 0)
     assert torch.signbit(out[0])
-    assert cache.launch((out, 1.0), None, (1,), {})
+    assert cache.launch((out, 1.0), None, (1,), 0)
     assert out[0].item() == 1.0
 
 
@@ -643,11 +660,11 @@ def test_native_cache_accepts_numpy_and_parameter_exports(launch_cache):
     out = np.empty_like(left)
     args = (left, right, out, 16)
     cache, _ = launch_cache(_vector_add, args)
-    assert cache.launch(args, None, (1,), {})
+    assert cache.launch(args, None, (1,), 0)
     np.testing.assert_array_equal(out, left + right)
     readonly = left.copy()
     readonly.flags.writeable = False
-    assert cache.launch((readonly, right, out, 16), None, (1,), {}) is None
+    assert cache.launch((readonly, right, out, 16), None, (1,), 0) is None
 
     left = torch.nn.Parameter(torch.arange(16, dtype=torch.float32),
                               requires_grad=False)
@@ -655,7 +672,7 @@ def test_native_cache_accepts_numpy_and_parameter_exports(launch_cache):
     out = torch.empty_like(right)
     args = (left, right, out, 16)
     cache, _ = launch_cache(_vector_add, args)
-    assert cache.launch(args, None, (1,), {})
+    assert cache.launch(args, None, (1,), 0)
     torch.testing.assert_close(out, left + right)
 
 
@@ -673,14 +690,12 @@ def test_native_cache_does_not_insert_mutated_launch_arguments():
 def test_native_cache_discovers_parameter_after_torch_import():
     code = """
 import sys
-from types import SimpleNamespace
 from cuda.tile._backends.cpu._cpu import LaunchCache
 assert "torch" not in sys.modules
-cache = LaunchCache((False,), 4)
+cache = LaunchCache((False,), 4, 16)
 import torch
 parameter = torch.nn.Parameter(torch.empty(16), requires_grad=False)
-cache.insert((parameter,), SimpleNamespace(native_plan=((1, "i"),)))
-assert len(cache) == 1
+assert isinstance(cache.launch((parameter,), None, (1,), 0), bytes)
 """
     subprocess.run([sys.executable, "-c", code], check=True)
 
@@ -695,7 +710,7 @@ def test_native_cache_falls_back_for_singleton_strides_and_subclasses():
     for first in (torch.empty_strided((1, 16), (64, 1)), arrays[0].as_subclass(Tensor)):
         args = (first, *arrays[1:], 16)
         cache.insert(args, SimpleNamespace(native_plan=()))
-        assert cache.launch(args, None, (1,), {}) is None
+        assert cache.launch(args, None, (1,), 0) is None
         assert len(cache) == 0
 
 

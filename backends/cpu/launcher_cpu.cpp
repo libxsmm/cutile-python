@@ -62,19 +62,13 @@ public:
   }
 
   void launchNative(const Arguments &arguments,
-                    const std::array<int64_t, 3> &grid, nb::handle options,
-                    nb::handle) const {
-    if (arguments.size() * 8 != argumentBytes)
-      throw nb::value_error("CPU argument buffer size does not match the kernel");
-    nb::object setting = nb::steal(
-        PyMapping_GetItemString(options.ptr(), "num_cpu_threads"));
-    if (!setting.is_valid() && !PyErr_ExceptionMatches(PyExc_KeyError))
-      throw nb::python_error();
-    if (!setting.is_valid())
-      PyErr_Clear();
-    int64_t threads = setting.is_valid() ? cutile::launch::index(setting) : 0;
-    run(arguments.data(), grid, threads);
+                    const std::array<int64_t, 3> &grid, nb::handle threads,
+                    nb::handle stream) const {
+    cutile::launch::synchronize(stream);
+    run(arguments.data(), grid, cutile::launch::index(threads));
   }
+
+  size_t argumentSlots() const { return argumentBytes / 8; }
 
 private:
   void run(const void *data, const std::array<int64_t, 3> &grid,

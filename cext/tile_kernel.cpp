@@ -2514,15 +2514,15 @@ struct LeafAnnotationNode : ParameterAnnotationNode {
     ArrayAnnotation array;
     ListAnnotation list;
 
-    virtual Kind kind() const { return Leaf; }
+    virtual Kind kind() const override { return Leaf; }
 
     virtual Status flatten_aggregate(AggregateCursor* cursor,
                                      const AggregateArgType& agg_type,
                                      Vec<RefPtr<LeafAnnotationNode>>* out) override {
-        for (size_t item_idx = 0; !cursor->at_aggregate_end(); ++item_idx) {
-            if (!flatten_parameter_annotation_node(this, cursor, out))
-                return ErrorRaised;
-        }
+      while (!cursor->at_aggregate_end()) {
+        if (!flatten_parameter_annotation_node(this, cursor, out))
+          return ErrorRaised;
+      }
         return OK;
     }
 };
@@ -2531,7 +2531,7 @@ struct LeafAnnotationNode : ParameterAnnotationNode {
 struct HomogeneousTupleNode : ParameterAnnotationNode {
     RefPtr<ParameterAnnotationNode> each;
 
-    virtual Kind kind() const { return HomogeneousTuple; }
+    virtual Kind kind() const override { return HomogeneousTuple; }
 
     virtual Status flatten_aggregate(AggregateCursor* cursor,
                                      const AggregateArgType& agg_type,
@@ -2539,9 +2539,9 @@ struct HomogeneousTupleNode : ParameterAnnotationNode {
         if (agg_type.kind != AggregateArgType::Tuple)
             return raise(PyExc_TypeError,
                          "Received a non-tuple argument for a parameter annotated as a tuple");
-        for (size_t item_idx = 0; !cursor->at_aggregate_end(); ++item_idx) {
-            if (!flatten_parameter_annotation_node(each.get(), cursor, out))
-                return ErrorRaised;
+        while (!cursor->at_aggregate_end()) {
+          if (!flatten_parameter_annotation_node(each.get(), cursor, out))
+            return ErrorRaised;
         }
         return OK;
     }
@@ -2551,7 +2551,7 @@ struct HomogeneousTupleNode : ParameterAnnotationNode {
 struct HeterogeneousTupleNode : ParameterAnnotationNode {
     Vec<RefPtr<ParameterAnnotationNode>> items;
 
-    virtual Kind kind() const { return HeterogeneousTuple; }
+    virtual Kind kind() const override { return HeterogeneousTuple; }
 
     virtual Status flatten_aggregate(AggregateCursor* cursor,
                                      const AggregateArgType& agg_type,

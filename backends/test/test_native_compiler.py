@@ -4,13 +4,14 @@
 
 from pathlib import Path
 import subprocess
+from importlib import import_module
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 import cuda.tile as ct
-from cuda.tile._backends import _native, cpu
+from cuda.tile._backends import _native
 from cuda.tile._cext import default_tile_context
 from cuda.tile._exception import TileCompilerTimeoutError
 
@@ -106,24 +107,32 @@ def _divide_with_rounding(mode):
     return divide
 
 
+@pytest.fixture
+def native_backend(native, monkeypatch):
+    backend = import_module(f"cuda.tile._backends.{native.backend}")
+    options = {}
+    if native.backend == "xpu":
+        monkeypatch.setenv("CUTILE_XPU_ARCH", "bmg")
+        options["block_threads"] = 32
+    return backend, backend.normalize_options(options)
+
+
 @pytest.mark.parametrize("mode", [ct.RoundingMode.RZ, ct.RoundingMode.RM,
                                   ct.RoundingMode.RP])
 @pytest.mark.parametrize("timeout", [None, 30])
-def test_native_rejects_unsupported_rounding(native, bytecode, monkeypatch, mode, timeout):
-    if native.backend != "cpu":
-        pytest.skip("requires the CPU compiler")
+def test_native_rejects_unsupported_rounding(native_backend, bytecode, monkeypatch, mode,
+                                             timeout):
+    backend, options = native_backend
     kernel = _divide_with_rounding(mode)
     args = tuple(np.ones(1, dtype=np.float32) for _ in range(3))
-    data, signature = bytecode(kernel, args, cpu)
+    data, signature = bytecode(kernel, args, backend)
     monkeypatch.setattr(default_tile_context.config, "compiler_timeout_sec", timeout)
     with pytest.raises(ValueError, match=f"unsupported rounding mode {mode.value}"):
-        cpu.compile(data, signature, cpu.Options(False))
+        backend.compile(data, signature, options)
 
 
-def test_native_worker_compiles_bytecode(native, bytecode, monkeypatch):
-    if native.backend != "cpu":
-        pytest.skip("requires the CPU compiler")
-    backend, options = cpu, cpu.Options(False)
+def test_native_worker_compiles_bytecode(native_backend, bytecode, monkeypatch):
+    backend, options = native_backend
     data, signature = bytecode(_empty, (), backend)
     monkeypatch.setattr(default_tile_context.config, "compiler_timeout_sec", 30)
     assert backend.compile(data, signature, options).startswith(b"\x7fELF")
