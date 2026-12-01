@@ -9,6 +9,7 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include <sycl/ext/oneapi/experimental/device_architecture.hpp>
 
 #include "../launch.h"
 
@@ -255,6 +256,18 @@ private:
 
 NB_MODULE(_level_zero, module) {
   cutile::launch::bindCache<XpuKernel>(module);
+  module.def("chip_for_architecture", [](uint64_t value) {
+    using Architecture = sycl::ext::oneapi::experimental::architecture;
+    switch (static_cast<Architecture>(value)) {
+    case Architecture::intel_gpu_bmg_g21:
+    case Architecture::intel_gpu_bmg_g31:
+      return "bmg";
+    case Architecture::intel_gpu_pvc:
+      return "pvc";
+    default:
+      return "";
+    }
+  });
   module.def(
       "synchronize",
       [](nb::handle stream) { resolveStream(stream).attr("synchronize")(); },

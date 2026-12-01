@@ -226,7 +226,9 @@ def cutile_block_scaled_matmul(A: torch.Tensor, A_scale: torch.Tensor,
     # Note: cuTile handles dtype compatibility within the kernel,
     # but inputs should generally match.
 
-    tm, tn, tk, scaling_block_size = 256, 256, 32, 32
+    tm, tn, scaling_block_size = 256, 256, 32
+    scales_per_k_tile = 4 if A_scale.ndim == 4 or B_scale.ndim == 4 else 1
+    tk = scales_per_k_tile * scaling_block_size
 
     # --- Get Matrix Dimensions ---
     m, k = A.shape

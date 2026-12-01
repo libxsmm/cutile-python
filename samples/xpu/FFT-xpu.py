@@ -4,6 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import os
+import sys
 
 import cuda.tile as ct
 import torch
@@ -13,6 +15,7 @@ ct.set_backend("xpu")
 
 # The tile program and factor generation are backend-independent. Keep them shared
 # with the CUDA sample so the numerical algorithm cannot diverge between backends.
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from FFT import fft_kernel, make_twiddles  # noqa: E402
 
 
@@ -64,8 +67,7 @@ def cutile_fft(
     )
     y_packed_out = torch.empty_like(x_packed_in)
 
-    # One workgroup handles one FFT batch entry, with an explicit launch block for
-    # this non-MMA tiled kernel.
+    # One workgroup handles one FFT batch entry.
     grid = (BS, 1, 1)
     options = {
         "block_threads": (1, 32, 16),
@@ -76,7 +78,7 @@ def cutile_fft(
                   (x_packed_in, y_packed_out,
                    W0_gmem, W1_gmem, W2_gmem,
                    T0_gmem, T1_gmem,
-                   N, F0, F1, F2, BS, atom_packing_dim))
+                   N, F0, F1, F2, 1, atom_packing_dim))
 
     return torch.view_as_complex(y_packed_out.reshape(BS, N, 2))
 

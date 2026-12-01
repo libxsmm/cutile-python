@@ -20,6 +20,7 @@ from .._signature import (
 )
 from .._util import bool_option, check_options, normalize_dims
 from ._level_zero import Kernel as _LevelZeroKernel
+from ._level_zero import chip_for_architecture as _chip_for_architecture
 from ._level_zero import synchronize as synchronize
 
 name = "xpu"
@@ -29,10 +30,6 @@ _DEFAULT_BLOCK = (512, 1, 1)
 _OPTIONS = ("block_threads", "assume_in_bounds",
             "xegpu_op_level", "large_register_file")
 _XEGPU_OP_LEVELS = ("workgroup", "subgroup", "lane")
-_DEVICE_IDS = {
-    "bmg": (0xE202, 0xE20B, 0xE20C, 0xE20D, 0xE212),
-    "pvc": (0x0B69, 0x0B6E, *range(0x0BD4, 0x0BDC), 0x0BE0, 0x0BE1, 0x0BE5),
-}
 
 
 @functools.lru_cache(maxsize=1)
@@ -41,11 +38,11 @@ def _detected_chip() -> str:
 
     if not torch.xpu.is_available():
         raise RuntimeError("XPU backend: set CUTILE_XPU_ARCH to compile without a GPU")
-    device_id = torch.xpu.get_device_properties(0).device_id
-    for chip, ids in _DEVICE_IDS.items():
-        if device_id in ids:
-            return chip
-    raise RuntimeError(f"XPU backend: unknown PCI device ID {device_id:#06x}; "
+    architecture = torch.xpu.get_device_properties(0).architecture
+    chip = _chip_for_architecture(architecture)
+    if chip:
+        return chip
+    raise RuntimeError(f"XPU backend: unknown device architecture {architecture:#x}; "
                        "set CUTILE_XPU_ARCH to a compatible XeGPU target")
 
 

@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import cuda.tile as ct
-from cuda.tile._backends import _native
+from cuda.tile._backends import _custom, _native
 
 
 @pytest.fixture(autouse=True)
@@ -34,7 +34,7 @@ def test_xpu_compiles_bytecode_without_tools_or_mlir_python(
     monkeypatch.delenv("CUTILE_XPU_ARCH")
     monkeypatch.setattr(torch.xpu, "is_available", lambda: True)
     monkeypatch.setattr(torch.xpu, "get_device_properties",
-                        lambda _: SimpleNamespace(device_id=0xE20B))
+                        lambda _: SimpleNamespace(architecture=0x500400400))
     monkeypatch.setenv("PATH", "")
     monkeypatch.setattr(
         _native.subprocess, "run",
@@ -112,6 +112,61 @@ def test_xpu_unused_arrays_keep_ranked_abi(native, bytecode, tmp_path, shape, sh
     assert signature.count("memref<") == 2
     expected = [8] * (3 + 2 * len(shape)) + [4] + [8] * 5
     assert _xpu_argument_sizes(binary) == dict(enumerate(expected))
+
+
+@ct.kernel
+def _gather_scatter(x, out, indices, MIXED: ct.Constant[bool]):
+    rows = ct.load(indices, index=(0,), shape=(8,))
+    columns = ct.arange(16, dtype=ct.int32)
+    tile = ct.gather(x, (rows[:, None], columns[None, :]))
+    if MIXED:
+        tile = tile + ct.load(x, index=(0, 0), shape=(8, 16))
+    ct.scatter(out, (rows[:, None], columns[None, :]), tile + 1)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_xpu_gathered_arrays_keep_ranked_abi(native, bytecode, tmp_path, mixed):
+    from cuda.tile._backends import xpu
+
+    args = (np.zeros((8, 16), dtype=np.float32), np.zeros((8, 16), dtype=np.float32),
+            np.arange(8, dtype=np.int32), mixed)
+    data, _ = bytecode(_gather_scatter, args, xpu)
+    dump = tmp_path / "kernel.mlir"
+    options = (data, (16, 1, 1), False, "workgroup", True, "bmg", str(dump), (2, 2, 1))
+    if mixed:
+        with pytest.raises(ValueError, match="ranked-memref ABI"):
+            native.compile_xpu(*options)
+        return
+    binary = native.compile_xpu(*options)
+    assert binary.startswith(b"\x7fELF")
+    lowered = dump.read_text()
+    assert "memref<*" not in lowered
+    assert "vector.gather" in lowered
+    assert "vector.scatter" in lowered
+    assert _xpu_argument_sizes(binary) == dict(enumerate([8] * 19))
+
+
+def test_xpu_gather_scatter_with_padded_rows(monkeypatch):
+    if not torch.xpu.is_available():
+        pytest.skip("requires an XPU device")
+    monkeypatch.delenv("CUTILE_XPU_ARCH")
+
+    rows = [9, 1, 7, 3, 5, 0, 10, 6]
+    source = torch.arange(11 * 21, dtype=torch.float32).reshape(11, 21)
+    expected = torch.full((11, 25), -1.0)
+    expected[rows, 3:19] = source[rows, 1:17] + 1
+    x = source.to("xpu")[:, 1:17]
+    out = torch.full_like(expected, -1.0, device="xpu")
+    indices = torch.tensor(rows, dtype=torch.int32, device="xpu")
+
+    previous = _custom.get_backend()
+    ct.set_backend("xpu")
+    try:
+        with ct.backend_options({"block_threads": 16}):
+            ct.launch(None, (1,), _gather_scatter, (x, out[:, 3:19], indices, False))
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+    finally:
+        ct.set_backend(previous)
 
 
 @ct.kernel

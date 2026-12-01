@@ -18,7 +18,8 @@ shared with CPU.
 - Clang and LLD for LLVM/MLIR. The cuTile extensions can use Clang or GCC.
 - Intel GPU software: Level Zero development headers and loader, the offline
   compiler libraries (`libocloc`) and `ocloc_api.h` development header.
-- SYCL headers and a SYCL runtime compatible with the PyTorch XPU build.
+- SYCL headers with the experimental BMG G21/G31 and PVC architecture enums,
+  and a SYCL runtime compatible with the PyTorch XPU build.
 - An Intel GPU and its driver to run kernels; a device is not required to build.
 
 No NVIDIA GPU, CUDA driver, or system CUDA Toolkit is required. The build group
@@ -107,7 +108,7 @@ Use `ct.backend_options({...})` around launches:
 | `xegpu_op_level` | `"workgroup"` | Initial XeGPU level: `"workgroup"`, `"subgroup"`, or `"lane"`. |
 | `large_register_file` | `True` | Enable the large register file. |
 
-The compiler selects `bmg` or `pvc` from the PCI device ID of `xpu:0`. For offline
+The compiler selects `bmg` or `pvc` from the architecture of `xpu:0`. For offline
 compilation or to override detection, set `CUTILE_XPU_ARCH` to the XeGPU product
 name before the first compile or launch.
 

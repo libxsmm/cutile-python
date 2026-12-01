@@ -25,7 +25,7 @@ def cutile_fmha(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor,
                 qk_scale: float | None = None,
                 input_pos: int = 0,
                 tile_m: int = 128,
-                tile_n: int = 128,
+                tile_n: int = 64,
                 query_group_size: int = 1,
                 causal: bool = False,
                 options: dict | None = None,
@@ -165,7 +165,7 @@ if __name__ == "__main__":
     print("\n--- Test 1: Non-Causal Attention ---")
     output_fmha_cutile_non_causal = cutile_fmha(
         Q=Q_input, K=K_input, V=V_input,
-        tile_m=128, tile_n=128,  # Increased tile sizes
+        tile_m=128, tile_n=64,
         causal=False,
         query_group_size=QUERY_GROUP_SIZE
     )
@@ -183,7 +183,7 @@ if __name__ == "__main__":
     print("\n--- Test 2: Causal Attention ---")
     output_fmha_cutile_causal = cutile_fmha(
         Q=Q_input, K=K_input, V=V_input,
-        tile_m=128, tile_n=128,  # Increased tile sizes
+        tile_m=128, tile_n=64,
         causal=True,
         query_group_size=QUERY_GROUP_SIZE
     )

@@ -95,19 +95,22 @@ def test_compiler_identity_caches_versions_but_tracks_rebuilds(monkeypatch):
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("device_id, chip", [(0xE20B, "bmg"), (0x0BD5, "pvc"), (0xFFFF, None)])
-def test_target_detection_uses_xpu0_pci_id(monkeypatch, device_id, chip):
+@pytest.mark.parametrize("architecture, chip", [
+    (0x500400400, "bmg"), (0x500800000, "bmg"),
+    (0x30F000700, "pvc"), (0, None),
+])
+def test_target_detection_uses_xpu0_architecture(monkeypatch, architecture, chip):
     monkeypatch.setattr(torch.xpu, "is_available", lambda: True)
 
     def properties(device):
         assert device == 0
-        return SimpleNamespace(device_id=device_id)
+        return SimpleNamespace(architecture=architecture)
 
     monkeypatch.setattr(torch.xpu, "get_device_properties", properties)
     xpu._detected_chip.cache_clear()
     try:
         if chip is None:
-            with pytest.raises(RuntimeError, match="unknown PCI device ID 0xffff"):
+            with pytest.raises(RuntimeError, match="unknown device architecture 0x0"):
                 xpu._detected_chip()
         else:
             assert xpu._detected_chip() == chip

@@ -62,7 +62,10 @@ def fmha_kernel(Q, K, V, Out,
     l_i = ct.full((TILE_M, 1), 0.0, dtype=np.float32)
     acc = ct.full((TILE_M, TILE_D), 0.0, dtype=np.float32)
 
-    # Load query tile for this batch, head, and M-chunk
+    # workaround for bug in llc: Place the load of q inside a conditional
+    # q = ct.full((TILE_M, TILE_D), 0.0, dtype=Q.dtype)
+    # if K.shape[2] > 0:
+    #     # Load query tile for this batch, head, and M-chunk
     q = ct.load(
         Q, index=(batch_idx, head_idx, bid_x, 0), shape=(1, 1, TILE_M, TILE_D)
     ).reshape((TILE_M, TILE_D))  # [TILE_M, TILE_D]

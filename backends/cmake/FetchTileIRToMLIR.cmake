@@ -4,10 +4,10 @@
 
 set(TILEIR_TO_MLIR_REPOSITORY "https://github.com/libxsmm/tileir-to-mlir"
     CACHE STRING "TileIRToMLIR repo URL")
-set(TILEIR_TO_MLIR_REVISION "7eeb1655cb4af986cc5aa53ca35ff87e7770d005"
+set(TILEIR_TO_MLIR_REVISION "c75d96c5ceaee8ec882441eabf2b70d72ac7b672"
     CACHE STRING "TileIRToMLIR revision")
 set(TILEIR_TO_MLIR_REVISION_SHA256
-    "c3946e02afeb443d4961dd81739f7d3fd3b94383871490df6f2cb2153b513c00"
+    "eb76bcec134d86de63611c476fe3720e6b2329189bbe9c3037b388a947782ef3"
     CACHE STRING "Expected SHA256 of the pinned TileIRToMLIR archive")
 
 set(CUDA_TILE_REPOSITORY "https://github.com/NVIDIA/cuda-tile"
