@@ -138,6 +138,62 @@ def test_launch_compiled_passes_runtime_arguments(frontend, backend):
         _backend.launch_compiled(None, (3,), compiled, (x, 2.0))
 
 
+def test_resolve_options_runs_once_per_launch_layout(frontend, backend):
+    resolved = []
+
+    def resolve_options(options, kernel, args, launch):
+        resolved.append(launch)
+        return options + ((("launch", launch is not None),))
+
+    backend.resolve_options = resolve_options
+    x, _, _ = _args()
+    compiled = _backend.compile_for_launch(_kernel, (x, 1.0, 4))
+    ct.launch("stream", (2,), _kernel, (x, 1.0, 4))
+    ct.launch("stream", (3,), _kernel, (x, 2.0, 4))
+
+    assert resolved == [None, ("stream", (2,))]
+    assert compiled.options == (("launch", False),)
+    launches = [call for call in backend.calls if call[0] == "launch"]
+    assert [loaded[2] for _, loaded, _ in launches] == [(("launch", True),)] * 2
+    assert backend.calls.count("compile") == 2
+
+
+def test_launch_resolution_is_cached_per_grid_and_skipped_in_benchmark(frontend, backend):
+    resolved = []
+
+    def resolve_options(options, kernel, args, launch):
+        resolved.append(launch)
+        return options
+
+    backend.resolve_options = resolve_options
+    backend.launch_cache_key = lambda options, grid: grid
+    args = _args()
+    ct.launch(None, (1,), _kernel, args)
+    ct.launch(None, (2,), _kernel, args)
+    ct.launch(None, (1,), _kernel, args)
+    _custom.benchmark(None, (3,), _kernel, args)
+
+    assert resolved == [(None, (1,)), (None, (2,)), None]
+    assert backend.calls.count("compile") == 1
+
+
+def test_concurrent_launches_share_option_resolution(frontend, backend):
+    resolved = []
+
+    def resolve_options(options, kernel, args, launch):
+        resolved.append(launch)
+        time.sleep(0.01)
+        return options
+
+    backend.resolve_options = resolve_options
+    args = _args()
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(lambda _: ct.launch(None, (1,), _kernel, args), range(4)))
+
+    assert resolved == [(None, (1,))]
+    assert backend.calls.count("compile") == 1
+
+
 def test_caches_are_bounded(frontend, backend, monkeypatch):
     monkeypatch.setattr(_custom, "_CACHE_LIMIT", 2)
     x, _, _ = _args()

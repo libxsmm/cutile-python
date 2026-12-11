@@ -76,7 +76,7 @@ import importlib.machinery
 import importlib.util
 import json
 import sys
-path, method, arguments = json.loads(sys.argv[1])
+path, method, arguments, json_result = json.loads(sys.argv[1])
 loader = importlib.machinery.ExtensionFileLoader("_compiler", path)
 _compiler = importlib.util.module_from_spec(
     importlib.util.spec_from_loader("_compiler", loader))
@@ -86,11 +86,14 @@ try:
 except (ValueError, RuntimeError) as error:
     sys.stderr.write(str(error))
     sys.exit(2 if isinstance(error, ValueError) else 3)
-sys.stdout.buffer.write(result)
+if json_result:
+    json.dump(result, sys.stdout)
+else:
+    sys.stdout.buffer.write(result)
 """
 
 
-def invoke(backend: str, method: str, bytecode: bytes, *arguments) -> bytes:
+def invoke(backend: str, method: str, bytecode: bytes, *arguments, json_result=False):
     module = compiler(backend)
     timeout = default_tile_context.config.compiler_timeout_sec
     if timeout is None:
@@ -99,7 +102,7 @@ def invoke(backend: str, method: str, bytecode: bytes, *arguments) -> bytes:
     try:
         process = subprocess.run(
             [sys.executable, "-c", _WORKER,
-             json.dumps((module.__file__, method, arguments))],
+             json.dumps((module.__file__, method, arguments, json_result))],
             input=bytecode, capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
         raise TileCompilerTimeoutError(
@@ -115,4 +118,4 @@ def invoke(backend: str, method: str, bytecode: bytes, *arguments) -> bytes:
     if process.stderr:
         sys.stderr.write(process.stderr.decode(errors="replace"))
         sys.stderr.flush()
-    return process.stdout
+    return json.loads(process.stdout) if json_result else process.stdout

@@ -107,10 +107,71 @@ Use `ct.backend_options({...})` around launches:
 | `assume_in_bounds` | `False` | Skip tile load/store bounds checks; requires all accesses to be in bounds. |
 | `xegpu_op_level` | `"workgroup"` | Initial XeGPU level: `"workgroup"`, `"subgroup"`, or `"lane"`. |
 | `large_register_file` | `True` | Enable the large register file. |
+| `prefetch` | `CUTILE_XPU_PREFETCH` or `"off"` | Cache prefetch of loop loads: `"off"`, `"auto"`, or a policy; see below. |
+| `xegpu_layout` | `None` | Layout configuration with `subgroup_tile` and optional `load_tiles` and `prefetch_tiles`. Supports rank-2 BF16 DPAS loops on BMG with a 1D power-of-two launch. |
 
 The compiler selects `bmg` or `pvc` from the architecture of `xpu:0`. For offline
 compilation or to override detection, set `CUTILE_XPU_ARCH` to the XeGPU product
 name before the first compile or launch.
+
+### Tune cache prefetch
+
+Prefetching the tiles of later loop iterations can hide memory latency, but
+whether it helps, and for which loads, depends on the kernel and its tile
+configuration. With `"auto"`, the first launch for each argument layout and
+grid times several policies on scratch copies of the tensors. The real launch
+uses the original arguments. If copies cannot preserve the layout or tuning
+fails, the launch falls back to `"off"`. Measurements do not flush L2 and
+may not reflect streaming workloads. The disk cache reuses the choice for
+the same kernel, options, argument layout, grid, compiler and device.
+`CUTILE_XPU_PREFETCH=auto` enables this for workgroup launches without an
+explicit policy. `CUTILE_XPU_PREFETCH_REPORT=1` reports choices and fallbacks.
+Compile-only calls and general kernel tuning benchmarks treat `"auto"` as `"off"`.
+
+To inspect or tune prefetching explicitly:
+
+```python
+from cuda.tile._backends.xpu import prefetch
+
+print(prefetch.groups(kernel, args))  # loads that can be prefetched
+result = prefetch.tune(stream, grid, kernel, args)
+with ct.backend_options({**options, "prefetch": result.best.config}):
+    ct.launch(stream, grid, kernel, args)
+```
+
+A prefetch group is the set of loads in one loop that read tiles of one shape
+from one array, such as the A or B operand of a GEMM, including all copies in
+an unrolled loop. The `prefetch` option maps group numbers to a distance in loop
+iterations. By default in-loop prefetches are inserted immediately before
+their loads. To issue group 1 before group 0 at the start of the loop, use
+`prefetch={0: {"distance": 1, "placement": "loop_start", "issue_order": 1},
+1: {"distance": 1, "placement": "loop_start", "issue_order": 0}}`.
+`xegpu_layout` only controls layouts. The workgroup and K tiles come from the
+kernel. The K tile must be a multiple of 16. The subgroup tile must divide
+the workgroup tile in both dimensions, and the 1D launch must supply one
+16-lane subgroup per subgroup tile. The layout supports
+row-major operands or a single physical transpose (K-by-M A or N-by-K B),
+loaded and transposed in registers. Subgroup grids are derived from the
+workgroup, subgroup, and prefetch tiles in their respective axes. For example,
+`xegpu_layout={"subgroup_tile": (32, 64), "load_tiles": {0: (32, 32)}}`
+overrides the block-load instruction tile for runtime argument 0. Instruction
+tiles use physical operand axes; a transposed load currently requires
+`(16, 16)`. Constants are not counted in the runtime argument indices.
+`prefetch_tiles` uses the same indices and physical axes, and selects the
+data tile per participating subgroup, not the instruction tile or lookahead.
+Explicit prefetch tiles must divide the physical operand tile and fit the
+launch subgroup count. For operands without an override, XeGPU infers the
+prefetch layout independently of the load tile override.
+An empty `prefetch` policy prepares the loops but inserts no prefetch;
+it is the baseline that tuning compares against.
+With up to two eligible groups, tuning tries every valid combination of off,
+one iteration ahead, and two iterations ahead. With more groups, it first
+tries the largest groups individually and all groups together at distance one,
+then tests longer distances for the winning policy.
+Explicit policies require the `"workgroup"` level; other levels treat `"auto"`
+as `"off"`.
+In-loop prefetches can go past the loop's end. The hardware drops block
+prefetches outside the tensor descriptor's shape.
 
 ### Diagnose a problem
 

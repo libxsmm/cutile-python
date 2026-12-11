@@ -31,7 +31,15 @@ logger = logging.getLogger(__name__)
 
 
 class Backend(Protocol):
-    """A backend module or object, as accepted by :func:`set_backend`."""
+    """A backend module or object, as accepted by :func:`set_backend`.
+
+    An optional ``resolve_options(options, kernel, args, launch)`` may replace
+    normalized options. On a launch cache miss it receives ``(stream, grid)``
+    and runs outside the compile lock, serialized per kernel. Compile-only
+    calls and benchmarks pass ``None`` and must not launch candidates.
+    ``launch_cache_key(options, grid)`` may add a hashable specialization to
+    both Python and native launch caches. Binaries remain grid-independent.
+    """
 
     #: Target name, e.g. ``"cpu"``; part of the disk cache key.
     name: str
@@ -200,12 +208,12 @@ class CompiledKernel:
 class _KernelCache:
     __slots__ = ("constants", "launches", "flat_launches", "native_launch",
                  "native_launches", "binaries", "lock",
-                 "compile_lock")
+                 "compile_lock", "resolve_lock")
 
     def __init__(self, constants: tuple[bool, ...]):
         # Whether each kernel parameter is a compile-time constant.
         self.constants = constants
-        # (backend, options, builder, argument layouts) -> CompiledKernel.
+        # (backend, options, launch specialization, builder, layouts) -> CompiledKernel.
         self.launches = OrderedDict()
         # Layouts that `launch` accepted, keyed by _flat_arguments -> CompiledKernel.
         self.flat_launches = OrderedDict()
@@ -219,6 +227,7 @@ class _KernelCache:
         self.lock = threading.Lock()
         # Serializes the compiles of this kernel.
         self.compile_lock = threading.Lock()
+        self.resolve_lock = threading.RLock()
 
 
 def _kernel_cache(kernel) -> _KernelCache:
@@ -272,7 +281,7 @@ def _argument_key(value, constant: bool, array: ArrayArgument | None):
 _SCALAR_TYPES = (int, float, bool)
 
 
-def _flat_arguments(backend, constants, args):
+def _flat_arguments(backend, constants, args, variant):
     """Return a layout key and ``launch_flat`` values for ``args``, or ``None`` if
     an argument is neither a builtin scalar nor an array with ``data_ptr()``.
 
@@ -280,7 +289,7 @@ def _flat_arguments(backend, constants, args):
     """
     if len(args) != len(constants):
         return None
-    key = [backend, _normalized_options(backend)]
+    key = [backend, _normalized_options(backend), variant]
     values = []
     tensor_type = getattr(sys.modules.get("torch"), "Tensor", None)
     for value, constant in zip(args, constants):
@@ -315,9 +324,13 @@ def _runtime_arguments(args, constants, arrays) -> tuple:
                  if not constant)
 
 
-def _compile_for_launch(backend, kernel, cache, args, arrays, signature_builder):
+def _compile_for_launch(backend, kernel, cache, args, arrays, signature_builder,
+                        launch=None, variant=None):
     options = _normalized_options(backend)
-    key = (backend, options, signature_builder,
+    resolve = getattr(backend, "resolve_options", None)
+    if resolve is not None and launch is None:
+        options = resolve(options, kernel, args, None)
+    key = (backend, options, variant, signature_builder,
            tuple(map(_argument_key, args, cache.constants, arrays)),
            # A custom builder may assume divisibility by a non-power of two.
            tuple(array.pointer if array is not None else None for array in arrays)
@@ -326,6 +339,19 @@ def _compile_for_launch(backend, kernel, cache, args, arrays, signature_builder)
         compiled = _lru_get(cache.launches, key)
     if compiled is not None:
         return compiled
+    if resolve is not None and launch is not None:
+        with cache.resolve_lock:
+            with cache.lock:
+                compiled = _lru_get(cache.launches, key)
+            if compiled is not None:
+                return compiled
+            options = resolve(options, kernel, args, launch)
+            return _compile_launch_miss(backend, kernel, cache, args, signature_builder,
+                                        key, options)
+    return _compile_launch_miss(backend, kernel, cache, args, signature_builder, key, options)
+
+
+def _compile_launch_miss(backend, kernel, cache, args, signature_builder, key, options):
     with cache.compile_lock:
         with cache.lock:
             compiled = _lru_get(cache.launches, key)
@@ -359,12 +385,12 @@ def compile_for_launch(kernel, args, *, signature_builder=build_signature):
         backend, kernel, cache, args, arrays, signature_builder)
 
 
-def _compile(kernel, cache, backend, signature, options):
+def _compile(kernel, cache, backend, signature, options, prepared=None):
     name = kernel._annotated_function.pyfunc.__name__
     key = (backend, options, mangle_kernel_name(name, signature), signature.symbol)
     compiled = _lru_get(cache.binaries, key)
     if compiled is None:
-        binary, signature = _compile_binary(kernel, backend, signature, options)
+        binary, signature = _compile_binary(kernel, backend, signature, options, prepared)
         loaded = backend.load(binary, signature, options)
         constants = tuple(isinstance(parameter, ConstantConstraint)
                           for parameter in signature.parameters)
@@ -372,6 +398,12 @@ def _compile(kernel, cache, backend, signature, options):
             backend, binary, signature, options, loaded, constants)
         _lru_put(cache.binaries, key, compiled)
     return compiled
+
+
+def _compile_prepared(kernel, backend, signature, options, prepared):
+    cache = _kernel_cache(kernel)
+    with cache.compile_lock:
+        return _compile(kernel, cache, backend, signature, options, prepared)
 
 
 def compile_bytecode(kernel, backend, signature) -> tuple[bytes, KernelSignature]:
@@ -387,8 +419,9 @@ def compile_bytecode(kernel, backend, signature) -> tuple[bytes, KernelSignature
     return bytes(result.bytecode), signature
 
 
-def _compile_binary(kernel, backend, signature, options):
-    bytecode, signature = compile_bytecode(kernel, backend, signature)
+def _compile_binary(kernel, backend, signature, options, prepared):
+    bytecode, signature = (compile_bytecode(kernel, backend, signature)
+                           if prepared is None else prepared)
 
     context = default_tile_context
     cache_dir = context.config.cache_dir
@@ -437,11 +470,13 @@ def launch(stream, grid, kernel, kernel_args, /, **options):
                         f"supported on CUDA")
     args = tuple(kernel_args)
     cache = _kernel_cache(kernel)
+    specialize = getattr(backend, "launch_cache_key", None)
+    variant = None if specialize is None else specialize(_normalized_options(backend), grid)
     native = None
     factory = getattr(backend, "make_launch_cache", None)
     if factory is not None:
         _, _, normalized, launch_options = _backend_options(backend)
-        native_key = (backend, normalized)
+        native_key = (backend, normalized, variant)
         memo = cache.native_launch
         if memo is not None and memo[0] == native_key:
             native = memo[1]
@@ -460,7 +495,7 @@ def launch(stream, grid, kernel, kernel_args, /, **options):
         if native_result is None:
             native = None
     launch_flat = getattr(backend, "launch_flat", None)
-    flat = launch_flat and _flat_arguments(backend, cache.constants, args)
+    flat = launch_flat and _flat_arguments(backend, cache.constants, args, variant)
     if flat:
         key, values = flat
         try:
@@ -476,7 +511,7 @@ def launch(stream, grid, kernel, kernel_args, /, **options):
                 return
     arrays = _describe(cache.constants, args)
     compiled = _compile_for_launch(
-        backend, kernel, cache, args, arrays, build_signature)
+        backend, kernel, cache, args, arrays, build_signature, (stream, grid), variant)
     backend.launch(compiled.loaded, stream, grid,
                    _runtime_arguments(args, cache.constants, arrays))
     if native is not None:
@@ -522,6 +557,7 @@ def benchmark_callable(stream, fn, args=()) -> float:
 
 def benchmark(stream, grid, kernel, args) -> float:
     """Time one launch on the active backend in microseconds."""
+    args = tuple(args)
     compiled = compile_for_launch(kernel, args)
     return benchmark_callable(
         stream, launch_compiled, (stream, grid, compiled, args))
